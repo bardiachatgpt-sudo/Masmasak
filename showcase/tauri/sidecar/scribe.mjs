@@ -1,0 +1,91 @@
+// Speech to text through Gemini (the user's own AI Studio key), for languages the local Parakeet model doesn't know,
+// Persian first. The key is passed in by the caller (it lives in the system's secret store, never in a file or a log),
+// and so is the audio: this module only builds the request and reads the answer.
+import { GEMINI_API } from './gemini.mjs';
+
+// Which engine recognises talking on Windows and Linux: 'local' (Parakeet on this computer, the default; nothing
+// leaves it) or 'gemini' (the recording goes to Google).
+export const STT_ENGINES = ['local', 'gemini'];
+export const STT_DEFAULT_ENGINE = 'local';
+export const sttEngineId = (v) => (STT_ENGINES.includes(v) ? v : STT_DEFAULT_ENGINE);
+
+// The languages that can be picked on Windows and Linux (macOS has its own list, with Apple's recognisers).
+// The names are what the model is told, so it writes the language in its own script.
+export const STT_LANGS = {
+  auto: 'whatever language is spoken',
+  'en-US': 'English',
+  'fa-IR': 'Persian (Farsi)',
+  'ar-SA': 'Arabic',
+  'he-IL': 'Hebrew',
+  'es-ES': 'Spanish',
+  'fr-FR': 'French',
+  'de-DE': 'German',
+  'it-IT': 'Italian',
+  'pt-BR': 'Portuguese',
+  'ja-JP': 'Japanese',
+  'ko-KR': 'Korean',
+  'zh-CN': 'Chinese',
+  'hi-IN': 'Hindi',
+};
+export const sttLangId = (v) => (Object.hasOwn(STT_LANGS, v) ? v : 'auto');
+
+// What Parakeet TDT 0.6B v3 reads (the base language codes). Picking anything else with the local engine would
+// give wrong text, so the panel points the user to Gemini then. 'auto' and English are fine either way.
+export const LOCAL_LANGS = ['bg', 'hr', 'cs', 'da', 'nl', 'en', 'et', 'fi', 'fr', 'de', 'el', 'hu', 'it', 'lv', 'lt', 'mt', 'pl', 'pt', 'ro', 'sk', 'sl', 'es', 'sv', 'ru', 'uk'];
+export const localCanRead = (lang) => sttLangId(lang) === 'auto' || LOCAL_LANGS.includes(sttLangId(lang).split('-')[0]);
+
+// The same model the app uses for quick Gemini jobs; it reads audio.
+export const STT_MODEL = 'gemini-3.8-flash';
+// A take can be a minute; Gemini reads that in a few seconds.
+const TIMEOUT = 30_000;
+
+/** Float samples (-1..1) from the helper's 16 kHz mic as a 16-bit mono WAV, the form Gemini takes inline. */
+export function wavFromSamples(samples, rate = 16000) {
+  const n = samples.length, buf = Buffer.alloc(44 + n * 2);
+  buf.write('RIFF', 0); buf.writeUInt32LE(36 + n * 2, 4); buf.write('WAVE', 8); buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(rate, 24); buf.writeUInt32LE(rate * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+  buf.write('data', 36); buf.writeUInt32LE(n * 2, 40);
+  for (let i = 0; i < n; i++) buf.writeInt16LE(Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767), 44 + i * 2);
+  return buf;
+}
+
+export const scribePrompt = (lang) => `Transcribe this audio word for word in ${STT_LANGS[sttLangId(lang)]}, written in that language's own script. `
+  + 'Do not translate, summarise, answer or add anything. Reply with the transcript only; if nobody speaks, reply with nothing.';
+
+export const scribeRequest = (wav, lang) => ({
+  contents: [{ parts: [{ text: scribePrompt(lang) }, { inline_data: { mime_type: 'audio/wav', data: Buffer.from(wav).toString('base64') } }] }],
+  generationConfig: { temperature: 0 },
+});
+
+const fail = (code, message, status) => Object.assign(new Error(message), { code, status });
+
+/**
+ * One recording (a WAV) to text. Throws an error with a code: 'key' (the key was refused), 'limit' (rate limited),
+ * 'network' (unreachable or timed out) or 'service' (Google answered with something else). Never includes the key.
+ */
+export async function geminiTranscribe({ key, wav, lang = 'auto', model = STT_MODEL, fetchImpl = fetch, timeout = TIMEOUT, signal } = {}) {
+  if (!key) throw fail('key', 'No Gemini key');
+  let r;
+  try {
+    r = await fetchImpl(`${GEMINI_API}/models/${model}:generateContent`, {
+      method: 'POST',
+      headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify(scribeRequest(wav, lang)),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
+    });
+  } catch (e) {
+    if (signal?.aborted) throw fail('aborted', 'Stopped');
+    throw fail('network', 'Could not reach Gemini');
+  }
+  if (!r.ok) {
+    const said = await r.json().then((j) => j?.error?.message).catch(() => null);
+    // A bad key is a 400 ("API_KEY_INVALID") as well as a 401 or 403.
+    if (r.status === 401 || r.status === 403 || (r.status === 400 && /api key/i.test(said ?? ''))) throw fail('key', 'Gemini refused the key', r.status);
+    if (r.status === 429) throw fail('limit', 'Gemini is rate limiting (the free allowance may be used up for now)', r.status);
+    throw fail('service', `Gemini: ${said ?? `error ${r.status}`}`, r.status);
+  }
+  const body = await r.json().catch(() => null);
+  const parts = body?.candidates?.[0]?.content?.parts ?? [];
+  return parts.map((p) => (typeof p.text === 'string' ? p.text : '')).join('').split(/\s+/).filter(Boolean).join(' ');
+}

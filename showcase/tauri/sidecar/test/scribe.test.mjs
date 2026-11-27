@@ -1,0 +1,111 @@
+// Speech to text through Gemini, and the language and engine picks on Windows and Linux. Run: npm test
+import assert from 'node:assert/strict';
+import { GEMINI_API } from '../gemini.mjs';
+import { LOCAL_LANGS, STT_DEFAULT_ENGINE, STT_ENGINES, STT_LANGS, STT_MODEL, geminiTranscribe, localCanRead, scribePrompt, scribeRequest, sttEngineId, sttLangId, wavFromSamples } from '../scribe.mjs';
+
+// The local engine is the default, and anything unknown falls back to it.
+assert.equal(STT_DEFAULT_ENGINE, 'local');
+assert.deepEqual(STT_ENGINES, ['local', 'gemini']);
+assert.equal(sttEngineId('gemini'), 'gemini');
+assert.equal(sttEngineId(undefined), 'local');
+assert.equal(sttEngineId('whisper'), 'local', 'not offered yet');
+
+// Persian is a choice; odd values become automatic.
+assert.ok(Object.hasOwn(STT_LANGS, 'fa-IR'));
+assert.equal(sttLangId('fa-IR'), 'fa-IR');
+assert.equal(sttLangId('xx-XX'), 'auto');
+assert.equal(sttLangId('__proto__'), 'auto');
+assert.equal(sttLangId(undefined), 'auto');
+
+// The local model reads European languages, not Persian.
+assert.ok(LOCAL_LANGS.includes('en') && LOCAL_LANGS.includes('de') && !LOCAL_LANGS.includes('fa'));
+assert.equal(localCanRead('auto'), true);
+assert.equal(localCanRead('en-US'), true);
+assert.equal(localCanRead('fr-FR'), true);
+assert.equal(localCanRead('fa-IR'), false);
+assert.equal(localCanRead('ja-JP'), false);
+
+// A WAV: 16-bit mono at the given rate, samples clamped.
+const wav = wavFromSamples(new Float32Array([0, 0.5, -0.5, 2, -2]), 16000);
+assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
+assert.equal(wav.readUInt16LE(22), 1, 'mono');
+assert.equal(wav.readUInt32LE(24), 16000);
+assert.equal(wav.readUInt16LE(34), 16, '16 bits');
+assert.equal(wav.readUInt32LE(40), 10, 'five samples, two bytes each');
+assert.equal(wav.length, 54);
+assert.equal(wav.readInt16LE(44), 0);
+assert.equal(wav.readInt16LE(46), 16384);
+assert.equal(wav.readInt16LE(50), 32767, 'clamped');
+assert.equal(wav.readInt16LE(52), -32767, 'clamped');
+
+// The request names the language and carries the audio, and says to change nothing.
+assert.match(scribePrompt('fa-IR'), /Persian \(Farsi\)/);
+assert.match(scribePrompt('fa-IR'), /own script/);
+assert.match(scribePrompt('nonsense'), /whatever language is spoken/);
+assert.match(scribePrompt('fa-IR'), /Do not translate/);
+const req = scribeRequest(wav, 'fa-IR');
+assert.equal(req.contents[0].parts[1].inline_data.mime_type, 'audio/wav');
+assert.equal(Buffer.from(req.contents[0].parts[1].inline_data.data, 'base64').equals(wav), true);
+assert.equal(req.generationConfig.temperature, 0);
+
+// A fake Google.
+const answer = (parts) => ({ candidates: [{ content: { parts } }] });
+const fake = (status, body) => {
+  const calls = [];
+  const fetchImpl = async (url, init) => { calls.push({ url, init }); return { ok: status < 300, status, json: async () => { if (body instanceof Error) throw body; return body; } }; };
+  return { fetchImpl, calls };
+};
+
+// It reads the text back, in Persian script, with the key in a header and never in the address or the body.
+{
+  const { fetchImpl, calls } = fake(200, answer([{ text: ' سلام،  حالت ' }, { text: 'چطوره؟\n' }]));
+  const text = await geminiTranscribe({ key: 'AIza-secret', wav, lang: 'fa-IR', fetchImpl });
+  assert.equal(text, 'سلام، حالت چطوره؟');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `${GEMINI_API}/models/${STT_MODEL}:generateContent`);
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(calls[0].init.headers['x-goog-api-key'], 'AIza-secret');
+  assert.ok(!calls[0].url.includes('AIza-secret'), 'the key is not in the address');
+  assert.ok(!calls[0].init.body.includes('AIza-secret'), 'the key is not in the body');
+  assert.match(JSON.parse(calls[0].init.body).contents[0].parts[0].text, /Persian/);
+}
+
+// Silence or a blocked answer is empty text, not an error.
+assert.equal(await geminiTranscribe({ key: 'k', wav, fetchImpl: fake(200, { candidates: [{ finishReason: 'SAFETY' }] }).fetchImpl }), '');
+assert.equal(await geminiTranscribe({ key: 'k', wav, fetchImpl: fake(200, {}).fetchImpl }), '');
+assert.equal(await geminiTranscribe({ key: 'k', wav, fetchImpl: fake(200, answer([{ inline_data: {} }])).fetchImpl }), '');
+
+// Failures carry a code, and never the key.
+const codeOf = async (opts) => geminiTranscribe({ key: 'AIza-secret', wav, ...opts }).then(() => null, (e) => e);
+{
+  const no = await codeOf({ key: '', fetchImpl: fake(200, {}).fetchImpl });
+  assert.equal(no.code, 'key', 'no key');
+  for (const status of [401, 403]) assert.equal((await codeOf({ fetchImpl: fake(status, { error: { message: 'no' } }).fetchImpl })).code, 'key');
+  assert.equal((await codeOf({ fetchImpl: fake(400, { error: { message: 'API key not valid. Please pass a valid API key.' } }).fetchImpl })).code, 'key');
+  assert.equal((await codeOf({ fetchImpl: fake(400, { error: { message: 'Unsupported audio' } }).fetchImpl })).code, 'service', 'a 400 that is not the key');
+  const limit = await codeOf({ fetchImpl: fake(429, { error: { message: 'quota' } }).fetchImpl });
+  assert.equal(limit.code, 'limit');
+  assert.match(limit.message, /rate limiting/);
+  const broke = await codeOf({ fetchImpl: fake(500, new Error('not json')).fetchImpl });
+  assert.equal(broke.code, 'service');
+  assert.equal(broke.status, 500);
+  const offline = await codeOf({ fetchImpl: async () => { throw new TypeError('fetch failed'); } });
+  assert.equal(offline.code, 'network');
+  for (const e of [no, limit, broke, offline]) assert.ok(!/AIza-secret/.test(e.message), 'the key is never in an error');
+}
+
+// Stopping it is its own code, and a hung request times out.
+{
+  const ctl = new AbortController();
+  const hang = (url, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new Error('aborted'))));
+  const p = codeOf({ fetchImpl: hang, signal: ctl.signal });
+  ctl.abort();
+  assert.equal((await p).code, 'aborted');
+  // (AbortSignal.timeout doesn't keep Node alive by itself, so the test does.)
+  const alive = setInterval(() => {}, 1000);
+  assert.equal((await codeOf({ fetchImpl: hang, timeout: 20 })).code, 'network');
+  clearInterval(alive);
+}
+
+console.log('scribe ok');
