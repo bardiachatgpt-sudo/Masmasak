@@ -39,15 +39,22 @@ export const STT_MODEL = 'gemini-3.8-flash';
 // A take can be a minute; Gemini reads that in a few seconds.
 const TIMEOUT = 30_000;
 
-/** Float samples (-1..1) from the helper's 16 kHz mic as a 16-bit mono WAV, the form Gemini takes inline. */
-export function wavFromSamples(samples, rate = 16000) {
-  const n = samples.length, buf = Buffer.alloc(44 + n * 2);
-  buf.write('RIFF', 0); buf.writeUInt32LE(36 + n * 2, 4); buf.write('WAVE', 8); buf.write('fmt ', 12);
+/** 16-bit little-endian mono PCM (what the voice helper sends) in a WAV, the form Gemini takes inline. */
+export function wavFromPcm16(pcm, rate = 16000) {
+  const n = pcm.length - (pcm.length % 2), buf = Buffer.alloc(44 + n);
+  buf.write('RIFF', 0); buf.writeUInt32LE(36 + n, 4); buf.write('WAVE', 8); buf.write('fmt ', 12);
   buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
   buf.writeUInt32LE(rate, 24); buf.writeUInt32LE(rate * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
-  buf.write('data', 36); buf.writeUInt32LE(n * 2, 40);
-  for (let i = 0; i < n; i++) buf.writeInt16LE(Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767), 44 + i * 2);
+  buf.write('data', 36); buf.writeUInt32LE(n, 40);
+  Buffer.from(pcm.buffer ?? pcm, pcm.byteOffset ?? 0, n).copy(buf, 44);
   return buf;
+}
+
+/** Float samples (-1..1) as the same WAV. */
+export function wavFromSamples(samples, rate = 16000) {
+  const pcm = Buffer.alloc(samples.length * 2);
+  for (let i = 0; i < samples.length; i++) pcm.writeInt16LE(Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767), i * 2);
+  return wavFromPcm16(pcm, rate);
 }
 
 export const scribePrompt = (lang) => `Transcribe this audio word for word in ${STT_LANGS[sttLangId(lang)]}, written in that language's own script. `

@@ -1,7 +1,7 @@
 // Speech to text through Gemini, and the language and engine picks on Windows and Linux. Run: npm test
 import assert from 'node:assert/strict';
 import { GEMINI_API } from '../gemini.mjs';
-import { LOCAL_LANGS, STT_DEFAULT_ENGINE, STT_ENGINES, STT_LANGS, STT_MODEL, geminiTranscribe, localCanRead, scribePrompt, scribeRequest, sttEngineId, sttLangId, wavFromSamples } from '../scribe.mjs';
+import { LOCAL_LANGS, STT_DEFAULT_ENGINE, STT_ENGINES, STT_LANGS, STT_MODEL, geminiTranscribe, localCanRead, scribePrompt, scribeRequest, sttEngineId, sttLangId, wavFromPcm16, wavFromSamples } from '../scribe.mjs';
 
 // The local engine is the default, and anything unknown falls back to it.
 assert.equal(STT_DEFAULT_ENGINE, 'local');
@@ -38,6 +38,16 @@ assert.equal(wav.readInt16LE(44), 0);
 assert.equal(wav.readInt16LE(46), 16384);
 assert.equal(wav.readInt16LE(50), 32767, 'clamped');
 assert.equal(wav.readInt16LE(52), -32767, 'clamped');
+
+// The helper sends 16-bit PCM: the same WAV, and a stray odd byte is dropped.
+{
+  const pcm = Buffer.alloc(10);
+  [0, 16384, -16383, 32767, -32767].forEach((x, i) => pcm.writeInt16LE(x, i * 2));
+  assert.equal(wavFromPcm16(pcm).equals(wav), true, 'the same bytes as from float samples');
+  assert.equal(wavFromPcm16(Buffer.concat([pcm, Buffer.from([7])])).length, 54, 'an odd byte is dropped');
+  assert.equal(wavFromPcm16(new Uint8Array(pcm)).length, 54, 'a plain byte array works too');
+  assert.equal(wavFromPcm16(Buffer.alloc(0)).readUInt32LE(40), 0, 'silence is an empty WAV');
+}
 
 // The request names the language and carries the audio, and says to change nothing.
 assert.match(scribePrompt('fa-IR'), /Persian \(Farsi\)/);

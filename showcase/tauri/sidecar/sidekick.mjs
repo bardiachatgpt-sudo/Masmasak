@@ -36,7 +36,7 @@ import { cleanWakeName, wakeName } from './wakename.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
-import { STT_LANGS, localCanRead, sttEngineId, sttLangId } from './scribe.mjs';
+import { STT_LANGS, geminiTranscribe, localCanRead, sttEngineId, sttLangId, wavFromPcm16 } from './scribe.mjs';
 import { copyText, createTools, expand, fitImage, formatWindows, imageBlock, oneYesNoAtATime, winOpen } from './tools.mjs';
 import { describeMarks } from './marks.mjs';
 import { faviconFor } from './draw.mjs';
@@ -2416,8 +2416,32 @@ const SPEECH_LANGS = ['auto', 'en-US', 'ar-SA', 'he-IL', 'es-ES', 'fr-FR', 'de-D
 const speechLangId = () => (MAC ? (SPEECH_LANGS.includes(config.speechLang) ? config.speechLang : 'auto') : sttLangId(config.speechLang));
 const speechEngineId = () => (NEEDS_MODEL ? sttEngineId(config.speechEngine) : 'local');
 let langInfo = null; // what the voice helper settled on for it: { id, engine, online }
+// Windows and Linux with the Gemini engine: a finished take comes from the voice helper as 16-bit PCM and goes to Gemini
+// with the key saved for it (the secret store; the same one that speaks), and the words go back. Any failure is answered
+// with an error and the helper reads the take on this computer instead, so talking never just stops working.
+let scribeSaidAt = 0;
+const SCRIBE_WHY = { key: 'I need a working Google AI Studio key to listen with Gemini', limit: 'Gemini is rate limiting right now (the free allowance may be used up)', network: "I couldn't reach Gemini" };
+async function scribeTake(m) {
+  const reply = (r) => send({ type: 'voice_text', take: m.take, ...r });
+  try {
+    const [key] = await voiceKey('gemini');
+    if (!key) throw Object.assign(new Error('no key'), { code: 'key' });
+    const text = await geminiTranscribe({ key, wav: wavFromPcm16(Buffer.from(String(m.pcm ?? ''), 'base64')), lang: speechLangId() });
+    logLine('scribe', { ok: true, chars: text.length }); // how long, never what was said
+    reply({ text });
+  } catch (e) {
+    const code = e?.code ?? 'service';
+    logLine('scribe', { ok: false, code });
+    reply({ error: code });
+    // Said once in a while, not every take.
+    if (Date.now() - scribeSaidAt > 10 * 60_000) {
+      scribeSaidAt = Date.now();
+      say(`${SCRIBE_WHY[code] ?? 'Gemini could not read that'}, so I read it on this computer instead.`, 'concerned');
+    }
+  }
+}
 const voiceConfig = () => {
-  send({ type: 'voice_config', enabled: VOICE_OK && config.voice && voiceReady(), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
+  send({ type: 'voice_config', enabled: VOICE_OK && config.voice && voiceReady(), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', ...(NEEDS_MODEL ? { model: MODEL_DIR, cloud: speechEngineId() === 'gemini' } : {}) });
   // The native listening pill beside the cursor stays hidden while the notch capsule is where I appear.
   send({ type: 'pill', on: notchMode() === 'off' });
 };
@@ -2479,6 +2503,7 @@ function onVoice(m) {
   }
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
   else if (m.type === 'voice_ready') micPick();
+  else if (m.type === 'voice_transcribe' && NEEDS_MODEL) scribeTake(m);
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
   else if (m.type === 'voice_lang') { langInfo = { id: String(m.id ?? ''), engine: String(m.engine ?? ''), online: !!m.online }; logLine('speech_lang', langInfo); panel(); }
   else if (m.type === 'voice_error') {
