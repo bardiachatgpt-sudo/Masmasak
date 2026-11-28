@@ -34,15 +34,26 @@ export const sttLangId = (v) => (Object.hasOwn(STT_LANGS, v) ? v : 'auto');
 export const LOCAL_LANGS = ['bg', 'hr', 'cs', 'da', 'nl', 'en', 'et', 'fi', 'fr', 'de', 'el', 'hu', 'it', 'lv', 'lt', 'mt', 'pl', 'pt', 'ro', 'sk', 'sl', 'es', 'sv', 'ru', 'uk'];
 export const localCanRead = (lang) => sttLangId(lang) === 'auto' || LOCAL_LANGS.includes(sttLangId(lang).split('-')[0]);
 
-// The model that reads takes. Measured on a real key (tools/check-gemini-stt.mjs): gemini-3.8-flash takes about 26 s
-// for 7 s of audio even with thinking off, so a faster one can be named in settings.json as "speechModel" until the
-// default is chosen from measurements.
-export const STT_MODEL = 'gemini-3.8-flash';
+// The model that reads takes, and the one tried when it fails. Measured on a real key with a Farsi recording
+// (tools/check-gemini-stt.mjs): gemini-3.5-flash-lite 0.8 s and right; gemini-3.8-flash 6 to 27 s; 3.6-flash 15 s;
+// 3.5-flash 20 s. "speechModel" in settings.json names another one to try first.
+export const STT_MODEL = 'gemini-3.5-flash-lite';
+export const STT_BACKUP = 'gemini-3.8-flash';
 export const sttModelId = (v) => (typeof v === 'string' && /^gemini-[a-z0-9][a-z0-9.-]{1,60}$/.test(v) ? v : STT_MODEL);
 // How long one request may take, and how long the whole take may (key, request and a retry). A take of a minute can
 // need a while, so these are generous; the helper waits a little longer still (CLOUD_WAIT in voice-win).
 const TIMEOUT = 30_000;
 export const SCRIBE_DEADLINE = 35_000;
+// The first model gets this long when there is a backup to turn to (it answers in about a second when it works).
+const FIRST_TIMEOUT = 15_000;
+// A model that was rate limited or overloaded is left alone this long, so the next takes go straight to the backup.
+const COOL_MS = 60_000;
+// What failures hand the take to the backup model: limits, overload and other service errors, and no answer in time.
+// Not a refused key (the backup has the same key), a missing key or a lost connection.
+const FALL_BACK = new Set(['limit', 'service', 'timeout']);
+const cooling = new Map(); // model -> when it may be tried again
+const variantOf = new Map(); // model -> which way of asking worked last (index in ATTEMPTS)
+export const resetScribeMemory = () => { cooling.clear(); variantOf.clear(); };
 
 /** 16-bit little-endian mono PCM (what the voice helper sends) in a WAV, the form Gemini takes inline. */
 export function wavFromPcm16(pcm, rate = 16000) {
@@ -65,16 +76,19 @@ export function wavFromSamples(samples, rate = 16000) {
 export const scribePrompt = (lang) => `Transcribe this audio word for word in ${STT_LANGS[sttLangId(lang)]}, written in that language's own script. `
   + 'Do not translate, summarise, answer or add anything. Reply with the transcript only; if nobody speaks, reply with nothing.';
 
+// Thinking only adds time to a job that is copying down what was said. Models differ in how it is turned down: most take
+// a budget of 0, some take no setting at all, and some only a level.
+const THINKING = { true: { thinkingConfig: { thinkingBudget: 0 } }, minimal: { thinkingConfig: { thinkingLevel: 'minimal' } } };
+const ATTEMPTS = [true, false, 'minimal'];
 export const scribeRequest = (wav, lang, { thinking = true } = {}) => ({
   contents: [{ parts: [{ text: scribePrompt(lang) }, { inline_data: { mime_type: 'audio/wav', data: Buffer.from(wav).toString('base64') } }] }],
-  // Thinking off: it only adds time to a job that is copying down what was said.
-  generationConfig: { temperature: 0, ...(thinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}) },
+  generationConfig: { temperature: 0, ...(THINKING[thinking] ?? {}) },
 });
 
 const waited = (ms) => (ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`);
 const fail = (code, message, status, detail) => Object.assign(new Error(message), { code, status, detail });
 // What goes in a log or back to the helper: short, and never a key (Google's own messages don't carry one, but be sure).
-export const scrub = (v) => String(v ?? '').replace(/AIza[0-9A-Za-z_-]{16,}/g, '[key]').replace(/\s+/g, ' ').trim().slice(0, 200);
+export const scrub = (v, max = 200) => String(v ?? '').replace(/AIza[0-9A-Za-z_-]{16,}/g, '[key]').replace(/\s+/g, ' ').trim().slice(0, max);
 
 /**
  * One recording (a WAV) to text. Throws an error with a code: 'key' (the key was refused), 'limit' (rate limited),
@@ -99,14 +113,14 @@ export async function geminiTranscribe({ key, wav, lang = 'auto', model = STT_MO
       throw fail('network', 'Could not reach Gemini', undefined, scrub(e?.cause?.code ?? e?.cause?.message ?? e?.message));
     }
   };
-  let r = await post(true);
-  let said = null;
-  if (!r.ok) said = await r.json().then((j) => j?.error?.message).catch(() => null);
-  // Some models don't take the thinking setting, and a few only say "invalid argument": any 400 that isn't about the
-  // key is asked again once without it (a 400 for another reason fails the same way, quickly, and is reported).
-  if (!r.ok && r.status === 400 && !/api key/i.test(said ?? '')) {
-    r = await post(false);
-    said = r.ok ? null : await r.json().then((j) => j?.error?.message).catch(() => null);
+  // Ask the way that worked last for this model; after a 400 that isn't about the key, the next way (a model that says only
+  // "invalid argument" is told apart from a bad request by trying the others, which fail as quickly).
+  let i = variantOf.get(model) ?? 0, r, said = null;
+  for (;; i++) {
+    r = await post(ATTEMPTS[i]);
+    if (r.ok) { variantOf.set(model, i); break; }
+    said = await r.json().then((j) => j?.error?.message).catch(() => null);
+    if (!(r.status === 400 && !/api key/i.test(said ?? '') && i + 1 < ATTEMPTS.length)) break;
   }
   if (!r.ok) {
     // A bad key is a 400 ("API_KEY_INVALID") as well as a 401 or 403.
@@ -124,11 +138,14 @@ const coded = (code, message) => Object.assign(new Error(message), { code });
 
 /**
  * One take from the voice helper, start to finish: the key, the request, the answer. Always resolves, in at most
- * `deadline` ms, with { text, ms } or { error, ms } (the error is a code: key, store, limit, network, timeout, service; `detail` says more: the HTTP status and Google's message, or why the connection failed),
- * so the helper is never left waiting and can read the take on this computer instead.
+ * `deadline` ms, with { text, model, ms } or { error, detail, ms } (the error is a code: key, store, limit, network, timeout,
+ * service; `detail` says more: the HTTP status and Google's message, or why the connection failed), so the helper is never
+ * left waiting and can read the take on this computer instead.
+ * The first model reads the take; if it is rate limited, overloaded, errors or is too slow, the backup does (a model that
+ * was rate limited or overloaded is skipped for a minute). A refused key, a missing key or a lost connection don't switch.
  * log(data) gets one small object per step (never the key or the words), to find where a take stopped.
  */
-export async function readTake({ getKey, pcm, lang = 'auto', log = () => {}, transcribe = geminiTranscribe, model = STT_MODEL, deadline = SCRIBE_DEADLINE, requestTimeout = TIMEOUT, now = Date.now } = {}) {
+export async function readTake({ getKey, pcm, lang = 'auto', log = () => {}, transcribe = geminiTranscribe, model = STT_MODEL, backup = STT_BACKUP, deadline = SCRIBE_DEADLINE, requestTimeout = TIMEOUT, now = Date.now } = {}) {
   const t0 = now();
   const ms = () => now() - t0;
   const ac = new AbortController();
@@ -141,10 +158,32 @@ export async function readTake({ getKey, pcm, lang = 'auto', log = () => {}, tra
     log({ phase: 'key', found: !!key, ms: ms() });
     if (!key) throw coded('key', 'No Gemini key');
     const wav = wavFromPcm16(pcm);
-    log({ phase: 'request', model, wavBytes: wav.length, ms: ms() });
-    const text = await transcribe({ key, wav, lang, model, timeout: requestTimeout, signal: ac.signal });
-    log({ phase: 'response', chars: text.length, ms: ms(), ...(over ? { late: true } : {}) }); // late: nobody was waiting any more
-    return { text };
+    // The first model, then the backup; one that was just rate limited or overloaded is skipped for a while.
+    const all = [model, ...(backup && backup !== model ? [backup] : [])];
+    const ready = all.filter((m) => (cooling.get(m) ?? 0) <= now());
+    const models = ready.length ? ready : all;
+    let firstFailure = null;
+    for (const [i, m] of models.entries()) {
+      const left = deadline - ms() - 1000; // keep a second to answer in
+      if (i > 0 && left < 3000) break;
+      const last = i === models.length - 1;
+      log({ phase: 'request', model: m, wavBytes: wav.length, ms: ms() });
+      try {
+        const text = await transcribe({ key, wav, lang, model: m, timeout: last ? Math.min(requestTimeout, Math.max(left, 1000)) : Math.min(requestTimeout, FIRST_TIMEOUT), signal: ac.signal });
+        log({ phase: 'response', model: m, ...(m !== all[0] ? { backup: true } : {}), chars: text.length, ms: ms(), ...(over ? { late: true } : {}) }); // late: nobody was waiting any more
+        return { text, model: m };
+      } catch (e) {
+        if (e?.code === 'limit' || e?.status >= 500) cooling.set(m, now() + COOL_MS);
+        log({ phase: 'model_failed', model: m, code: e?.code ?? 'service', status: e?.status ?? null, detail: scrub(e?.detail ?? e?.message), ms: ms() });
+        if (!FALL_BACK.has(e?.code) || last) {
+          // Both failed: say so for both, so the log shows what each one answered.
+          if (firstFailure) e.detail = scrub(`${firstFailure.model}: ${firstFailure.detail}; ${m}: ${e.detail ?? e.message}`, 320);
+          throw e;
+        }
+        firstFailure ??= { model: m, detail: scrub(e?.detail ?? e?.message, 120) };
+      }
+    }
+    throw coded('timeout', 'Gemini took too long'); // no time was left for the backup
   })();
   work.catch(() => {}); // a failure after the deadline has been answered already
   try {
@@ -153,7 +192,7 @@ export async function readTake({ getKey, pcm, lang = 'auto', log = () => {}, tra
     over = true;
     ac.abort();
     const code = e?.code && e.code !== 'aborted' ? e.code : 'service';
-    const detail = scrub(e?.detail ?? e?.message);
+    const detail = scrub(e?.detail ?? e?.message, 320);
     log({ phase: 'failed', code, status: e?.status ?? null, detail, ms: ms() });
     return { error: code, detail, ms: ms() };
   } finally {

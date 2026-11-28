@@ -139,7 +139,7 @@ const DEFAULTS = {
   onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, volume: 100, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, setupVersion: 0, size: 'default', look: 'classic', introDone: false,
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   speechLang: 'auto', // the language talking is recognised in: 'auto' (macOS: follows the Mac's language list), or a locale like 'ar-SA' or 'fa-IR'
-  speechModel: '', // the Gemini model that reads takes (Windows and Linux): '' is the app's pick; a name like 'gemini-3.8-flash-lite' tries another
+  speechModel: '', // the Gemini model that tries a take first (Windows and Linux): '' is the app's pick (gemini-3.5-flash-lite); gemini-3.8-flash is the backup
   speechEngine: 'local', // what reads talking on Windows and Linux: 'local' (Parakeet on this computer) or 'gemini' (the recording goes to Google; scribe.mjs)
   tts: 'fish', // which one speaks: 'fish' (Fish Audio), 'gemini' or 'voicestudio' (the VoiceStudio app on this computer)
   studioSpeak: 'short', // how much VoiceStudio says out loud: 'short', 'medium' or 'full' (it renders slower than real time)

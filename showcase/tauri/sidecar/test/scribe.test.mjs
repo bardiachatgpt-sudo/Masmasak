@@ -1,7 +1,7 @@
 // Speech to text through Gemini, and the language and engine picks on Windows and Linux. Run: npm test
 import assert from 'node:assert/strict';
 import { GEMINI_API } from '../gemini.mjs';
-import { LOCAL_LANGS, STT_DEFAULT_ENGINE, STT_ENGINES, STT_LANGS, STT_MODEL, SCRIBE_DEADLINE, geminiTranscribe, localCanRead, readTake, scribePrompt, scribeRequest, sttEngineId, sttLangId, sttModelId, wavFromPcm16, wavFromSamples } from '../scribe.mjs';
+import { LOCAL_LANGS, STT_BACKUP, STT_DEFAULT_ENGINE, STT_ENGINES, STT_LANGS, STT_MODEL, SCRIBE_DEADLINE, geminiTranscribe, localCanRead, readTake, resetScribeMemory, scribePrompt, scribeRequest, sttEngineId, sttLangId, sttModelId, wavFromPcm16, wavFromSamples } from '../scribe.mjs';
 
 // The local engine is the default, and anything unknown falls back to it.
 assert.equal(STT_DEFAULT_ENGINE, 'local');
@@ -61,6 +61,10 @@ assert.equal(req.generationConfig.temperature, 0);
 assert.deepEqual(req.generationConfig.thinkingConfig, { thinkingBudget: 0 }, 'thinking off: it only adds time');
 assert.equal(scribeRequest(wav, 'fa-IR', { thinking: false }).generationConfig.thinkingConfig, undefined);
 
+// The fast model first, the slower one as the backup.
+assert.equal(STT_MODEL, 'gemini-3.5-flash-lite');
+assert.equal(STT_BACKUP, 'gemini-3.8-flash');
+
 // The model: the app's pick, or a Gemini model named in settings; anything odd is ignored.
 assert.equal(sttModelId(''), STT_MODEL);
 assert.equal(sttModelId(undefined), STT_MODEL);
@@ -95,7 +99,8 @@ const fake = (status, body) => {
   assert.match(JSON.parse(calls[0].init.body).contents[0].parts[0].text, /Persian/);
 }
 
-// A model that refuses the thinking setting is asked again without it, once, and the answer counts.
+// A model that refuses the thinking setting is asked again without it, and the way that worked is remembered.
+resetScribeMemory();
 {
   const bodies = [];
   const fetchImpl = async (url, init) => {
@@ -108,12 +113,27 @@ const fake = (status, body) => {
   assert.equal(bodies.length, 2);
   assert.deepEqual(bodies[0].generationConfig.thinkingConfig, { thinkingBudget: 0 });
   assert.equal(bodies[1].generationConfig.thinkingConfig, undefined);
-  // A plain "invalid argument" is asked again without the setting too, once, and if it still fails it is reported.
+  resetScribeMemory();
+  // A plain "invalid argument" is asked the other ways too (no setting, then a level), and if all fail it is reported.
   let n = 0;
   const other = await geminiTranscribe({ key: 'k', wav, fetchImpl: async () => { n++; return { ok: false, status: 400, json: async () => ({ error: { message: 'Request contains an invalid argument.' } }) }; } }).catch((e) => e);
-  assert.equal(n, 2, 'one more try, without thinkingConfig');
+  assert.equal(n, 3, 'budget 0, then no setting, then a level');
   assert.equal(other.code, 'service');
   assert.equal(other.detail, 'HTTP 400: Request contains an invalid argument.');
+  // A model that wants a level: the third way works, and the next take goes straight to it.
+  resetScribeMemory();
+  const sent = [];
+  const levelOnly = async (u, init) => {
+    const b = JSON.parse(init.body);
+    sent.push(b.generationConfig.thinkingConfig ?? null);
+    return b.generationConfig.thinkingConfig?.thinkingLevel ? { ok: true, status: 200, json: async () => answer([{ text: 'ok' }]) } : { ok: false, status: 400, json: async () => ({ error: { message: 'Request contains an invalid argument.' } }) };
+  };
+  await geminiTranscribe({ key: 'k', wav, fetchImpl: levelOnly });
+  assert.deepEqual(sent, [{ thinkingBudget: 0 }, null, { thinkingLevel: 'minimal' }]);
+  sent.length = 0;
+  await geminiTranscribe({ key: 'k', wav, fetchImpl: levelOnly });
+  assert.deepEqual(sent, [{ thinkingLevel: 'minimal' }], 'remembered: no wasted tries');
+  resetScribeMemory();
   // A refused key is not retried, and neither is anything that isn't a 400.
   n = 0;
   const badKey = await geminiTranscribe({ key: 'k', wav, fetchImpl: async () => { n++; return { ok: false, status: 400, json: async () => ({ error: { message: 'API key not valid. Please pass a valid API key.' } }) }; } }).catch((e) => e);
@@ -177,12 +197,13 @@ const codeOf = async (opts) => geminiTranscribe({ key: 'AIza-secret', wav, ...op
 
 // readTake: a take from the voice helper, start to finish. It always answers, in time, and logs where it got to.
 {
+  resetScribeMemory();
   const alive = setInterval(() => {}, 1000); // (timers that run out are what's tested: keep Node alive for them)
   const pcm = Buffer.alloc(3200);
   const never = () => new Promise(() => {});
   const run = async (opts) => {
     const logs = [];
-    const r = await readTake({ pcm, lang: 'fa-IR', model: 'gemini-3.8-flash-lite', log: (d) => logs.push(d), deadline: 60, requestTimeout: 40, ...opts });
+    const r = await readTake({ pcm, lang: 'fa-IR', model: 'gemini-3.8-flash-lite', backup: null, log: (d) => logs.push(d), deadline: 60, requestTimeout: 40, ...opts });
     return { r, logs, phases: logs.map((l) => l.phase) };
   };
 
@@ -236,6 +257,99 @@ const codeOf = async (opts) => geminiTranscribe({ key: 'AIza-secret', wav, ...op
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(slow.r.error, 'timeout', 'the answer already given stands');
   assert.deepEqual(slow.logs.slice(n).map((l) => [l.phase, l.late]), [['response', true]], 'it is only noted in the log, as late');
+
+  // The backup: when the first model can't, the second reads the take.
+  {
+    resetScribeMemory();
+    const calls = [];
+    let t = 1_000_000;
+    const clock = () => t;
+    const fails = (code, status, detail) => Object.assign(new Error(code), { code, status, detail });
+    const FAST = 'gemini-3.5-flash-lite', SLOW = 'gemini-3.8-flash';
+    const both = (first, second = async () => 'سلام') => async (o) => { calls.push([o.model, o.timeout]); return o.model === FAST ? first(o) : second(o); };
+    const go = (transcribe, extra = {}) => run({ getKey: async () => 'k', model: FAST, backup: SLOW, now: clock, transcribe, deadline: 60_000, requestTimeout: 30_000, ...extra });
+
+    // Fine: only the first is asked, and it is given 15 s (a backup is waiting).
+    const fine = await go(both(async () => 'سلام'));
+    assert.equal(fine.r.text, 'سلام');
+    assert.equal(fine.r.model, FAST);
+    assert.deepEqual(calls.map((c) => c[0]), [FAST]);
+    assert.equal(calls[0][1], 15_000);
+
+    // Rate limited: the backup reads it, and the log says so.
+    calls.length = 0;
+    const limited = await go(both(async () => { throw fails('limit', 429, 'HTTP 429: quota'); }));
+    assert.equal(limited.r.text, 'سلام');
+    assert.equal(limited.r.model, SLOW);
+    assert.deepEqual(calls.map((c) => c[0]), [FAST, SLOW]);
+    assert.deepEqual(limited.phases, ['received', 'key', 'request', 'model_failed', 'request', 'response']);
+    assert.equal(limited.logs.find((l) => l.phase === 'model_failed').code, 'limit');
+    assert.equal(limited.logs.at(-1).backup, true);
+
+    // Cooling off: the next takes (within a minute) go straight to the backup; after it, the first is tried again.
+    calls.length = 0;
+    await go(both(async () => { throw new Error('should not be asked'); }));
+    assert.deepEqual(calls.map((c) => c[0]), [SLOW], 'skipped while cooling off');
+    t += 61_000;
+    calls.length = 0;
+    await go(both(async () => 'سلام'));
+    assert.deepEqual(calls.map((c) => c[0]), [FAST], 'back to the first after a minute');
+
+    // Overloaded (503), any other service error (404, 400), and too slow: all hand over. Only 5xx and limits cool off.
+    for (const [err, cools] of [[fails('service', 503, 'HTTP 503: high demand'), true], [fails('service', 404, 'HTTP 404: gone'), false], [fails('service', 400, 'HTTP 400: bad'), false], [fails('timeout', undefined, 'no answer in 15 s'), false]]) {
+      resetScribeMemory();
+      calls.length = 0;
+      const r = (await go(both(async () => { throw err; }))).r;
+      assert.equal(r.text, 'سلام', err.detail);
+      assert.deepEqual(calls.map((c) => c[0]), [FAST, SLOW]);
+      calls.length = 0;
+      await go(both(async () => { throw err; }));
+      assert.equal(calls.length, cools ? 1 : 2, `${err.detail}: ${cools ? 'left alone for a while' : 'tried again next time'}`);
+    }
+    resetScribeMemory();
+
+    // No switch for a refused key, a lost connection or a missing key: the backup would fail the same way.
+    for (const err of [fails('key', 403, 'HTTP 403'), fails('network', undefined, 'ECONNRESET')]) {
+      calls.length = 0;
+      const r = (await go(both(async () => { throw err; }))).r;
+      assert.equal(r.error, err.code);
+      assert.deepEqual(calls.map((c) => c[0]), [FAST]);
+    }
+
+    // Both fail: the answer is the backup's, and the detail has what each said.
+    calls.length = 0;
+    const bad = await go(both(async () => { throw fails('limit', 429, 'HTTP 429: quota'); }, async () => { throw fails('service', 503, 'HTTP 503: high demand'); }));
+    assert.equal(bad.r.error, 'service');
+    assert.match(bad.r.detail, /gemini-3\.5-flash-lite: HTTP 429: quota; gemini-3\.8-flash: HTTP 503: high demand/);
+    assert.equal(bad.phases.filter((p) => p === 'model_failed').length, 2);
+    resetScribeMemory();
+
+    // The backup only gets what time is left: none (under 3 s) and it isn't tried.
+    calls.length = 0;
+    let clk = 0;
+    const slowFirst = await go(both(async () => { clk += 56_500; throw fails('timeout', undefined, 'no answer'); }), { now: () => clk, deadline: 60_000 });
+    assert.equal(slowFirst.r.error, 'timeout');
+    assert.deepEqual(calls.map((c) => c[0]), [FAST], 'no time left for the backup');
+    resetScribeMemory();
+    calls.length = 0;
+    clk = 0;
+    await go(both(async () => { clk += 20_000; throw fails('timeout', undefined, 'no answer'); }), { now: () => clk, deadline: 60_000 });
+    assert.equal(calls[1][0], SLOW);
+    assert.equal(calls[1][1], 30_000, 'the backup gets the rest, up to the usual limit');
+    resetScribeMemory();
+    calls.length = 0;
+    clk = 0;
+    await go(both(async () => { clk += 40_000; throw fails('timeout', undefined, 'no answer'); }), { now: () => clk, deadline: 60_000 });
+    assert.equal(calls[1][1], 19_000, 'the rest of the time, less a second to answer in');
+
+    // No backup (or the same model named twice): one try.
+    resetScribeMemory();
+    calls.length = 0;
+    await go(both(async () => { throw fails('limit', 429, 'quota'); }), { backup: null });
+    await go(both(async () => { throw fails('limit', 429, 'quota'); }), { backup: FAST });
+    assert.equal(calls.length, 2);
+    resetScribeMemory();
+  }
 
   // The log has sizes and timings only: never the key or the words.
   const text = JSON.stringify([...ok.logs, ...limited.logs, ...stuckRequest.logs]);
