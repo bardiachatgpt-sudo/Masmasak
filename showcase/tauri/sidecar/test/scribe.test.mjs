@@ -102,19 +102,29 @@ const codeOf = async (opts) => geminiTranscribe({ key: 'AIza-secret', wav, ...op
   assert.equal(broke.status, 500);
   const offline = await codeOf({ fetchImpl: async () => { throw new TypeError('fetch failed'); } });
   assert.equal(offline.code, 'network');
+  // What's in the detail: the HTTP status and Google's words; the reason a connection failed; never a key.
+  assert.equal(limit.detail, 'HTTP 429: quota');
+  assert.equal(broke.detail, 'HTTP 500');
+  assert.equal(offline.detail, 'fetch failed');
+  const reset = await codeOf({ fetchImpl: async () => { throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) }); } });
+  assert.equal(reset.detail, 'ECONNRESET', 'the real reason, not just "fetch failed"');
+  const leaky = await codeOf({ fetchImpl: fake(400, { error: { message: 'bad request for AIzaSyA1234567890abcdefghij and more' } }).fetchImpl });
+  assert.ok(!/AIza/.test(leaky.detail) && /\[key\]/.test(leaky.detail), 'a key in Google\'s message is hidden');
   for (const e of [no, limit, broke, offline]) assert.ok(!/AIza-secret/.test(e.message), 'the key is never in an error');
 }
 
 // Stopping it is its own code, and a hung request times out.
 {
   const ctl = new AbortController();
-  const hang = (url, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new Error('aborted'))));
+  const hang = (url, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(init.signal.reason)));
   const p = codeOf({ fetchImpl: hang, signal: ctl.signal });
   ctl.abort();
   assert.equal((await p).code, 'aborted');
   // (AbortSignal.timeout doesn't keep Node alive by itself, so the test does.)
   const alive = setInterval(() => {}, 1000);
-  assert.equal((await codeOf({ fetchImpl: hang, timeout: 20 })).code, 'network');
+  const slow = await codeOf({ fetchImpl: hang, timeout: 20 });
+  assert.equal(slow.code, 'timeout', 'no answer in time is not "network"');
+  assert.equal(slow.detail, 'no answer in 20 ms');
   clearInterval(alive);
 }
 
@@ -152,6 +162,8 @@ const codeOf = async (opts) => geminiTranscribe({ key: 'AIza-secret', wav, ...op
   const limited = await run({ getKey: async () => 'k', transcribe: async () => { throw Object.assign(new Error('x'), { code: 'limit', status: 429 }); } });
   assert.equal(limited.r.error, 'limit');
   assert.equal(limited.logs.at(-1).status, 429);
+  assert.equal(limited.logs.at(-1).detail, 'x', 'the log carries the reason');
+  assert.equal(limited.r.detail, 'x');
   assert.equal((await run({ getKey: async () => 'k', transcribe: async () => { throw new Error('boom'); } })).r.error, 'service');
 
   // Nothing hangs the helper: a key that never comes, or a request that never answers, ends at the deadline.

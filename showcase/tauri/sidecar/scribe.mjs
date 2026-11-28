@@ -65,7 +65,10 @@ export const scribeRequest = (wav, lang) => ({
   generationConfig: { temperature: 0 },
 });
 
-const fail = (code, message, status) => Object.assign(new Error(message), { code, status });
+const waited = (ms) => (ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`);
+const fail = (code, message, status, detail) => Object.assign(new Error(message), { code, status, detail });
+// What goes in a log or back to the helper: short, and never a key (Google's own messages don't carry one, but be sure).
+export const scrub = (v) => String(v ?? '').replace(/AIza[0-9A-Za-z_-]{16,}/g, '[key]').replace(/\s+/g, ' ').trim().slice(0, 200);
 
 /**
  * One recording (a WAV) to text. Throws an error with a code: 'key' (the key was refused), 'limit' (rate limited),
@@ -83,14 +86,17 @@ export async function geminiTranscribe({ key, wav, lang = 'auto', model = STT_MO
     });
   } catch (e) {
     if (signal?.aborted) throw fail('aborted', 'Stopped');
-    throw fail('network', 'Could not reach Gemini');
+    // Waiting too long and not getting through are different problems: the first says Google was slow to answer.
+    if (e?.name === 'TimeoutError') throw fail('timeout', `No answer in ${waited(timeout)}`, undefined, `no answer in ${waited(timeout)}`);
+    throw fail('network', 'Could not reach Gemini', undefined, scrub(e?.cause?.code ?? e?.cause?.message ?? e?.message));
   }
   if (!r.ok) {
     const said = await r.json().then((j) => j?.error?.message).catch(() => null);
     // A bad key is a 400 ("API_KEY_INVALID") as well as a 401 or 403.
-    if (r.status === 401 || r.status === 403 || (r.status === 400 && /api key/i.test(said ?? ''))) throw fail('key', 'Gemini refused the key', r.status);
-    if (r.status === 429) throw fail('limit', 'Gemini is rate limiting (the free allowance may be used up for now)', r.status);
-    throw fail('service', `Gemini: ${said ?? `error ${r.status}`}`, r.status);
+    const detail = scrub(`HTTP ${r.status}${said ? `: ${said}` : ''}`);
+    if (r.status === 401 || r.status === 403 || (r.status === 400 && /api key/i.test(said ?? ''))) throw fail('key', 'Gemini refused the key', r.status, detail);
+    if (r.status === 429) throw fail('limit', 'Gemini is rate limiting (the free allowance may be used up for now)', r.status, detail);
+    throw fail('service', `Gemini: ${said ?? `error ${r.status}`}`, r.status, detail);
   }
   const body = await r.json().catch(() => null);
   const parts = body?.candidates?.[0]?.content?.parts ?? [];
@@ -101,7 +107,7 @@ const coded = (code, message) => Object.assign(new Error(message), { code });
 
 /**
  * One take from the voice helper, start to finish: the key, the request, the answer. Always resolves, in at most
- * `deadline` ms, with { text, ms } or { error, ms } (the error is a code: key, store, limit, network, timeout, service),
+ * `deadline` ms, with { text, ms } or { error, ms } (the error is a code: key, store, limit, network, timeout, service; `detail` says more: the HTTP status and Google's message, or why the connection failed),
  * so the helper is never left waiting and can read the take on this computer instead.
  * log(data) gets one small object per step (never the key or the words), to find where a take stopped.
  */
@@ -130,8 +136,9 @@ export async function readTake({ getKey, pcm, lang = 'auto', log = () => {}, tra
     over = true;
     ac.abort();
     const code = e?.code && e.code !== 'aborted' ? e.code : 'service';
-    log({ phase: 'failed', code, status: e?.status ?? null, ms: ms() });
-    return { error: code, ms: ms() };
+    const detail = scrub(e?.detail ?? e?.message);
+    log({ phase: 'failed', code, status: e?.status ?? null, detail, ms: ms() });
+    return { error: code, detail, ms: ms() };
   } finally {
     clearTimeout(timer);
   }

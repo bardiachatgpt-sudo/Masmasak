@@ -2420,15 +2420,23 @@ let langInfo = null; // what the voice helper settled on for it: { id, engine, o
 // with the key saved for it (the secret store; the same one that speaks), and the words go back. Any failure is answered
 // with an error and the helper reads the take on this computer instead, so talking never just stops working.
 let scribeSaidAt = 0;
+// Each step goes to the activity log (<Data>/logs/<date>.log) and to stderr, which the app keeps in sidekick.log beside
+// sidekick-voice.log: one of them is always where you are already looking.
+let scribeLogged = false;
+const scribeLog = (take) => (d) => {
+  if (!scribeLogged) { scribeLogged = true; console.error(`[scribe] activity log: ${LOG_DIR}`); }
+  logLine('scribe', { take, ...d });
+  console.error(`[scribe] ${JSON.stringify({ take, ...d })}`);
+};
 const SCRIBE_WHY = { key: 'I need a working Google AI Studio key to listen with Gemini', store: "I couldn't read your Gemini key", limit: 'Gemini is rate limiting right now (the free allowance may be used up)', network: "I couldn't reach Gemini", timeout: 'Gemini took too long' };
 async function scribeTake(m) {
   const r = await readTake({
     getKey: async () => (await voiceKey('gemini'))[0],
     pcm: Buffer.from(String(m.pcm ?? ''), 'base64'),
     lang: speechLangId(),
-    log: (d) => logLine('scribe', { take: m.take, ...d }), // sizes and timings, never the key or what was said
+    log: scribeLog(m.take), // sizes and timings, never the key or what was said
   });
-  send({ type: 'voice_text', take: m.take, ...(r.error ? { error: r.error } : { text: r.text }) });
+  send({ type: 'voice_text', take: m.take, ...(r.error ? { error: r.error, detail: r.detail } : { text: r.text }) });
   // Said once in a while, not every take.
   if (r.error && Date.now() - scribeSaidAt > 10 * 60_000) {
     scribeSaidAt = Date.now();

@@ -2055,8 +2055,8 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         Some("voice_mic") => to_voice(app, &json!({ "cmd": "mic", "id": msg.get("id").and_then(Value::as_str).unwrap_or("") })),
         // The app's answer for a take it read for the voice helper (Gemini): {"take":n,"text":"…"} or {"take":n,"error":"…"}.
         Some("voice_text") => {
-            eprintln!("voice: the sidecar answered take {} ({})", msg.get("take").and_then(Value::as_u64).unwrap_or(0), msg.get("error").and_then(Value::as_str).unwrap_or("with text"));
-            to_voice(app, &json!({ "cmd": "text", "take": msg.get("take"), "text": msg.get("text"), "error": msg.get("error") }));
+            eprintln!("voice: the sidecar answered take {} ({}{})", msg.get("take").and_then(Value::as_u64).unwrap_or(0), msg.get("error").and_then(Value::as_str).unwrap_or("with text"), msg.get("detail").and_then(Value::as_str).map(|d| format!(": {d}")).unwrap_or_default());
+            to_voice(app, &json!({ "cmd": "text", "take": msg.get("take"), "text": msg.get("text"), "error": msg.get("error"), "detail": msg.get("detail") }));
         }
         Some("voice_config") => {
             if let Some(dir) = msg.get("model").and_then(Value::as_str) {

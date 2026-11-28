@@ -979,7 +979,12 @@ impl Voice {
                 Some("text") => {
                     let take = msg.get("take").and_then(Value::as_u64).unwrap_or(0);
                     let text = msg.get("text").and_then(Value::as_str).map(str::to_owned);
-                    let error = msg.get("error").and_then(Value::as_str).map(str::to_owned).or_else(|| text.is_none().then(|| "no text".to_owned()));
+                    // The app says why it failed ("HTTP 404: model not found", "no answer in 12 s", "ECONNRESET"): kept in the log.
+                    let error = msg.get("error").and_then(Value::as_str).map(|e| match msg.get("detail").and_then(Value::as_str) {
+                        Some(d) if !d.is_empty() => format!("{e}: {d}"),
+                        _ => e.to_owned(),
+                    });
+                    let error = error.or_else(|| text.is_none().then(|| "no text".to_owned()));
                     self.on_cloud_text(take, text, error);
                 }
                 // Muting the speakers while listening is macOS-only for now.
