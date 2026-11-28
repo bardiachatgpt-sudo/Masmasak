@@ -108,11 +108,20 @@ const fake = (status, body) => {
   assert.equal(bodies.length, 2);
   assert.deepEqual(bodies[0].generationConfig.thinkingConfig, { thinkingBudget: 0 });
   assert.equal(bodies[1].generationConfig.thinkingConfig, undefined);
-  // Any other 400 isn't retried.
+  // A plain "invalid argument" is asked again without the setting too, once, and if it still fails it is reported.
   let n = 0;
-  const other = await geminiTranscribe({ key: 'k', wav, fetchImpl: async () => { n++; return { ok: false, status: 400, json: async () => ({ error: { message: 'Unsupported audio' } }) }; } }).catch((e) => e);
-  assert.equal(n, 1);
+  const other = await geminiTranscribe({ key: 'k', wav, fetchImpl: async () => { n++; return { ok: false, status: 400, json: async () => ({ error: { message: 'Request contains an invalid argument.' } }) }; } }).catch((e) => e);
+  assert.equal(n, 2, 'one more try, without thinkingConfig');
   assert.equal(other.code, 'service');
+  assert.equal(other.detail, 'HTTP 400: Request contains an invalid argument.');
+  // A refused key is not retried, and neither is anything that isn't a 400.
+  n = 0;
+  const badKey = await geminiTranscribe({ key: 'k', wav, fetchImpl: async () => { n++; return { ok: false, status: 400, json: async () => ({ error: { message: 'API key not valid. Please pass a valid API key.' } }) }; } }).catch((e) => e);
+  assert.equal(n, 1);
+  assert.equal(badKey.code, 'key');
+  n = 0;
+  await geminiTranscribe({ key: 'k', wav, fetchImpl: async () => { n++; return { ok: false, status: 404, json: async () => ({ error: { message: 'model not found' } }) }; } }).catch(() => {});
+  assert.equal(n, 1);
   // A different model goes in the address.
   const urls = [];
   await geminiTranscribe({ key: 'k', wav, model: 'gemini-3.8-flash-lite', fetchImpl: async (u) => { urls.push(u); return { ok: true, status: 200, json: async () => answer([{ text: 'x' }]) }; } });

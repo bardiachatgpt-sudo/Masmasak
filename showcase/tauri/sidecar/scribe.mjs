@@ -102,8 +102,9 @@ export async function geminiTranscribe({ key, wav, lang = 'auto', model = STT_MO
   let r = await post(true);
   let said = null;
   if (!r.ok) said = await r.json().then((j) => j?.error?.message).catch(() => null);
-  // A model that doesn't take the thinking setting says so with a 400: ask again without it.
-  if (!r.ok && r.status === 400 && /thinking/i.test(said ?? '')) {
+  // Some models don't take the thinking setting, and a few only say "invalid argument": any 400 that isn't about the
+  // key is asked again once without it (a 400 for another reason fails the same way, quickly, and is reported).
+  if (!r.ok && r.status === 400 && !/api key/i.test(said ?? '')) {
     r = await post(false);
     said = r.ok ? null : await r.json().then((j) => j?.error?.message).catch(() => null);
   }

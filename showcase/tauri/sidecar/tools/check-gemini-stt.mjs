@@ -4,13 +4,15 @@
 // - the recording: a .wav, .mp3, .flac, .ogg or .aac of you saying the EXPECT sentence (without one, 7 s of a tone is
 //   used: the timing still counts, the words don't)
 // - EXPECT: what you said; each model is scored on how many of its words it got
-// - MODELS: a comma list to try instead of the default ones
+// - MODELS: a comma list to try instead of the default ones (names as in the key's list, without "models/")
+// Each model is asked with thinking turned off in the ways models differ on: thinkingBudget 0, no setting at all, then
+// thinkingLevel minimal and low. The first way that works is shown, and every refusal is printed in full.
 // The key is only read from the environment: it isn't written anywhere.
 import fs from 'node:fs';
 const KEY = process.env.GEMINI_API_KEY;
 if (!KEY) { console.log('Set GEMINI_API_KEY first (see the usage at the top of this file).'); process.exit(1); }
 const API = 'https://generativelanguage.googleapis.com/v1beta';
-const CANDIDATES = (process.env.MODELS || 'gemini-3.8-flash-lite,gemini-3.5-flash-lite,gemini-2.5-flash-lite,gemini-2.5-flash,gemini-3.8-flash').split(',').map((s) => s.trim()).filter(Boolean);
+const CANDIDATES = (process.env.MODELS || 'gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-flash').split(',').map((s) => s.trim()).filter(Boolean);
 const EXPECT = process.env.EXPECT || '';
 const file = process.argv[2];
 const MIME = { wav: 'audio/wav', mp3: 'audio/mp3', flac: 'audio/flac', ogg: 'audio/ogg', aac: 'audio/aac', m4a: 'audio/mp4' };
@@ -25,24 +27,27 @@ else {
 }
 console.log(`Audio: ${(bytes.length / 1024).toFixed(0)} KB (${mime})${file ? '' : ' (a tone: only the timing means anything)'}, node ${process.version}\n`);
 const prompt = 'Transcribe this audio word for word, written in the language\'s own script. Do not translate, summarise, answer or add anything. Reply with the transcript only; if nobody speaks, reply with nothing.';
-const body = (thinking) => JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: bytes.toString('base64') } }] }], generationConfig: { temperature: 0, ...(thinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } });
+const VARIANTS = [['thinkingBudget 0', { thinkingConfig: { thinkingBudget: 0 } }], ['no thinking setting', {}], ['thinkingLevel minimal', { thinkingConfig: { thinkingLevel: 'minimal' } }], ['thinkingLevel low', { thinkingConfig: { thinkingLevel: 'low' } }]];
+const body = (extra) => JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: bytes.toString('base64') } }] }], generationConfig: { temperature: 0, ...extra } });
 const head = { 'x-goog-api-key': KEY, 'content-type': 'application/json' };
 const short = (s, n = 160) => String(s ?? '').replace(/AIza[0-9A-Za-z_-]{16,}/g, '[key]').replace(/\s+/g, ' ').slice(0, n);
 const norm = (s) => s.normalize('NFKC').replace(/[\p{P}\p{S}]/gu, ' ').toLowerCase().split(/\s+/).filter(Boolean);
 const score = (said) => { const want = norm(EXPECT), got = new Set(norm(said)); return want.length ? Math.round(100 * want.filter((w) => got.has(w)).length / want.length) : null; };
 
-async function once(model) {
-  const t0 = Date.now();
-  try {
-    let thinking = true;
-    let r = await fetch(`${API}/models/${model}:generateContent`, { method: 'POST', headers: head, body: body(thinking), signal: AbortSignal.timeout(60000) });
-    let j = await r.json().catch(() => null);
-    if (r.status === 400 && /thinking/i.test(j?.error?.message ?? '')) { thinking = false; r = await fetch(`${API}/models/${model}:generateContent`, { method: 'POST', headers: head, body: body(false), signal: AbortSignal.timeout(60000) }); j = await r.json().catch(() => null); }
-    const ms = Date.now() - t0;
-    if (!r.ok) return { ms, error: `HTTP ${r.status}: ${short(j?.error?.message)}` };
-    const said = (j?.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? '').join('').trim();
-    return { ms, said, thinking: j?.usageMetadata?.thoughtsTokenCount ?? 0, thinkingOff: thinking };
-  } catch (e) { return { ms: Date.now() - t0, error: `${e.name} ${e.cause?.code ?? ''} ${short(e.cause?.message ?? e.message)}` }; }
+async function once(model, only) {
+  const t0 = Date.now(), refused = [];
+  for (const [name, extra] of only ? [only] : VARIANTS) {
+    try {
+      const r = await fetch(`${API}/models/${model}:generateContent`, { method: 'POST', headers: head, body: body(extra), signal: AbortSignal.timeout(60000) });
+      const j = await r.json().catch(() => null);
+      if (r.status === 400 && !/api key/i.test(j?.error?.message ?? '')) { refused.push(`${name}: ${short(j?.error?.message, 300)}${j?.error?.details ? ` ${short(JSON.stringify(j.error.details), 300)}` : ''}`); continue; }
+      const ms = Date.now() - t0;
+      if (!r.ok) return { ms, error: `HTTP ${r.status}: ${short(j?.error?.message, 300)}`, refused };
+      const said = (j?.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? '').join('').trim();
+      return { ms, said, thinking: j?.usageMetadata?.thoughtsTokenCount ?? 0, variant: [name, extra], refused };
+    } catch (e) { return { ms: Date.now() - t0, error: `${e.name} ${e.cause?.code ?? ''} ${short(e.cause?.message ?? e.message)}`, refused }; }
+  }
+  return { ms: Date.now() - t0, error: 'every way of asking got HTTP 400', refused };
 }
 
 let listed = null;
@@ -56,10 +61,12 @@ try {
 const results = [];
 for (const model of CANDIDATES) {
   if (listed && !listed.has(model)) { console.log(`${model}: not on this key's list, skipped`); continue; }
-  const runs = [await once(model)];
-  if (!runs[0].error && runs[0].ms < 20000) runs.push(await once(model));
+  const first = await once(model);
+  const runs = [first];
+  if (!first.error && first.ms < 20000) runs.push(await once(model, first.variant)); // a second run, the way that worked
+  for (const f of first.refused) console.log(`   (refused: ${f})`);
   for (const [i, r] of runs.entries()) {
-    console.log(`${model} run ${i + 1}: ${r.error ? `FAILED after ${r.ms} ms, ${r.error}` : `${(r.ms / 1000).toFixed(1)} s, thinking tokens ${r.thinking}${r.thinkingOff ? '' : ' (this model refused the thinking setting)'}${EXPECT ? `, ${score(r.said)}% of the words right` : ''}\n   says: ${short(r.said) || '(nothing)'}`}`);
+    console.log(`${model} run ${i + 1}: ${r.error ? `FAILED after ${r.ms} ms, ${r.error}` : `${(r.ms / 1000).toFixed(1)} s, thinking tokens ${r.thinking}, worked with: ${r.variant[0]}${EXPECT ? `, ${score(r.said)}% of the words right` : ''}\n   says: ${short(r.said) || '(nothing)'}`}`);
   }
   const good = runs.filter((r) => !r.error);
   if (good.length) results.push({ model, secs: Math.min(...good.map((r) => r.ms)) / 1000, score: EXPECT ? Math.max(...good.map((r) => score(r.said))) : null, said: good[0].said });
