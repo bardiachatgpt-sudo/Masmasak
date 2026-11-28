@@ -158,9 +158,10 @@ const MAX_SESSION: f64 = 60.0;
 // Keep the mic open a moment after release so a word said while letting go isn't clipped.
 const TAIL: f64 = 0.3;
 const FINAL_TIMEOUT: f64 = 30.0;
-// The app answers within 15 s, with words or an error. If nothing comes in this long (the message got lost, the app is
-// stuck), the take is read here instead, so a take can never hang on Gemini.
-const CLOUD_WAIT: f64 = 20.0;
+// The app answers within 35 s (Gemini needed about 26 s for a short take when measured), with words or an error. If
+// nothing comes in this long (the message got lost, the app is stuck), the take is read here instead, so a take can
+// never hang on Gemini.
+const CLOUD_WAIT: f64 = 40.0;
 const READ_EVERY: f64 = 0.8;
 // Parakeet makes up words ("Thank you.") from silence, so a take is only read once the mic heard a voice:
 // about -49 dBFS, above room noise and below quiet speech.
@@ -1290,7 +1291,7 @@ mod tests {
         let take = v.take;
         assert_eq!(v.phase, Phase::Finishing);
         let waits = v.final_until.expect("it doesn't wait for ever") - v.sent_at;
-        assert!(waits <= 20.0 + 0.001, "waits at most {waits} s");
+        assert!(waits > 35.0 && waits <= 40.0 + 0.001, "waits longer than the app's own limit, but not for ever: {waits} s");
         v.tick();
         assert!(jobs.try_recv().is_err(), "still waiting before the time is up");
         assert_eq!(v.phase, Phase::Finishing);

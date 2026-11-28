@@ -1,7 +1,7 @@
 // Speech to text through Gemini, and the language and engine picks on Windows and Linux. Run: npm test
 import assert from 'node:assert/strict';
 import { GEMINI_API } from '../gemini.mjs';
-import { LOCAL_LANGS, STT_DEFAULT_ENGINE, STT_ENGINES, STT_LANGS, STT_MODEL, geminiTranscribe, localCanRead, readTake, scribePrompt, scribeRequest, sttEngineId, sttLangId, wavFromPcm16, wavFromSamples } from '../scribe.mjs';
+import { LOCAL_LANGS, STT_DEFAULT_ENGINE, STT_ENGINES, STT_LANGS, STT_MODEL, SCRIBE_DEADLINE, geminiTranscribe, localCanRead, readTake, scribePrompt, scribeRequest, sttEngineId, sttLangId, sttModelId, wavFromPcm16, wavFromSamples } from '../scribe.mjs';
 
 // The local engine is the default, and anything unknown falls back to it.
 assert.equal(STT_DEFAULT_ENGINE, 'local');
@@ -58,6 +58,20 @@ const req = scribeRequest(wav, 'fa-IR');
 assert.equal(req.contents[0].parts[1].inline_data.mime_type, 'audio/wav');
 assert.equal(Buffer.from(req.contents[0].parts[1].inline_data.data, 'base64').equals(wav), true);
 assert.equal(req.generationConfig.temperature, 0);
+assert.deepEqual(req.generationConfig.thinkingConfig, { thinkingBudget: 0 }, 'thinking off: it only adds time');
+assert.equal(scribeRequest(wav, 'fa-IR', { thinking: false }).generationConfig.thinkingConfig, undefined);
+
+// The model: the app's pick, or a Gemini model named in settings; anything odd is ignored.
+assert.equal(sttModelId(''), STT_MODEL);
+assert.equal(sttModelId(undefined), STT_MODEL);
+assert.equal(sttModelId('gemini-3.8-flash-lite'), 'gemini-3.8-flash-lite');
+assert.equal(sttModelId('gemini-2.5-flash'), 'gemini-2.5-flash');
+assert.equal(sttModelId('gpt-4o'), STT_MODEL);
+assert.equal(sttModelId('gemini-3.8-flash/../../x'), STT_MODEL);
+assert.equal(sttModelId('models/gemini-3.8-flash?key=1'), STT_MODEL);
+
+// Time to answer: a take can take a while (26 s was measured), so the limits fit that, and the helper waits longer still.
+assert.ok(SCRIBE_DEADLINE >= 30_000 && SCRIBE_DEADLINE <= 45_000);
 
 // A fake Google.
 const answer = (parts) => ({ candidates: [{ content: { parts } }] });
@@ -79,6 +93,30 @@ const fake = (status, body) => {
   assert.ok(!calls[0].url.includes('AIza-secret'), 'the key is not in the address');
   assert.ok(!calls[0].init.body.includes('AIza-secret'), 'the key is not in the body');
   assert.match(JSON.parse(calls[0].init.body).contents[0].parts[0].text, /Persian/);
+}
+
+// A model that refuses the thinking setting is asked again without it, once, and the answer counts.
+{
+  const bodies = [];
+  const fetchImpl = async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return bodies.length === 1
+      ? { ok: false, status: 400, json: async () => ({ error: { message: 'Thinking budget is not supported for this model.' } }) }
+      : { ok: true, status: 200, json: async () => answer([{ text: 'سلام' }]) };
+  };
+  assert.equal(await geminiTranscribe({ key: 'k', wav, fetchImpl }), 'سلام');
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[0].generationConfig.thinkingConfig, { thinkingBudget: 0 });
+  assert.equal(bodies[1].generationConfig.thinkingConfig, undefined);
+  // Any other 400 isn't retried.
+  let n = 0;
+  const other = await geminiTranscribe({ key: 'k', wav, fetchImpl: async () => { n++; return { ok: false, status: 400, json: async () => ({ error: { message: 'Unsupported audio' } }) }; } }).catch((e) => e);
+  assert.equal(n, 1);
+  assert.equal(other.code, 'service');
+  // A different model goes in the address.
+  const urls = [];
+  await geminiTranscribe({ key: 'k', wav, model: 'gemini-3.8-flash-lite', fetchImpl: async (u) => { urls.push(u); return { ok: true, status: 200, json: async () => answer([{ text: 'x' }]) }; } });
+  assert.equal(urls[0], `${GEMINI_API}/models/gemini-3.8-flash-lite:generateContent`);
 }
 
 // Silence or a blocked answer is empty text, not an error.
@@ -135,7 +173,7 @@ const codeOf = async (opts) => geminiTranscribe({ key: 'AIza-secret', wav, ...op
   const never = () => new Promise(() => {});
   const run = async (opts) => {
     const logs = [];
-    const r = await readTake({ pcm, lang: 'fa-IR', log: (d) => logs.push(d), deadline: 60, requestTimeout: 40, ...opts });
+    const r = await readTake({ pcm, lang: 'fa-IR', model: 'gemini-3.8-flash-lite', log: (d) => logs.push(d), deadline: 60, requestTimeout: 40, ...opts });
     return { r, logs, phases: logs.map((l) => l.phase) };
   };
 
@@ -149,6 +187,8 @@ const codeOf = async (opts) => geminiTranscribe({ key: 'AIza-secret', wav, ...op
   assert.equal(seen.wav.toString('ascii', 0, 4), 'RIFF', 'the PCM went out as a WAV');
   assert.equal(seen.wav.length, 44 + pcm.length);
   assert.equal(seen.timeout, 40, 'the request has its own, shorter timeout');
+  assert.equal(seen.model, 'gemini-3.8-flash-lite', 'the model reaches the request');
+  assert.equal(ok.logs[2].model, 'gemini-3.8-flash-lite', 'and the log');
   assert.equal(ok.logs[0].pcmBytes, 3200);
   assert.equal(ok.logs[1].found, true);
 

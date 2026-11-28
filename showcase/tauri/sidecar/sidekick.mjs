@@ -36,7 +36,7 @@ import { cleanWakeName, wakeName } from './wakename.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
-import { STT_LANGS, localCanRead, readTake, sttEngineId, sttLangId } from './scribe.mjs';
+import { STT_LANGS, localCanRead, readTake, sttEngineId, sttLangId, sttModelId } from './scribe.mjs';
 import { copyText, createTools, expand, fitImage, formatWindows, imageBlock, oneYesNoAtATime, winOpen } from './tools.mjs';
 import { describeMarks } from './marks.mjs';
 import { faviconFor } from './draw.mjs';
@@ -139,6 +139,7 @@ const DEFAULTS = {
   onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, volume: 100, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, setupVersion: 0, size: 'default', look: 'classic', introDone: false,
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   speechLang: 'auto', // the language talking is recognised in: 'auto' (macOS: follows the Mac's language list), or a locale like 'ar-SA' or 'fa-IR'
+  speechModel: '', // the Gemini model that reads takes (Windows and Linux): '' is the app's pick; a name like 'gemini-3.8-flash-lite' tries another
   speechEngine: 'local', // what reads talking on Windows and Linux: 'local' (Parakeet on this computer) or 'gemini' (the recording goes to Google; scribe.mjs)
   tts: 'fish', // which one speaks: 'fish' (Fish Audio), 'gemini' or 'voicestudio' (the VoiceStudio app on this computer)
   studioSpeak: 'short', // how much VoiceStudio says out loud: 'short', 'medium' or 'full' (it renders slower than real time)
@@ -2434,6 +2435,7 @@ async function scribeTake(m) {
     getKey: async () => (await voiceKey('gemini'))[0],
     pcm: Buffer.from(String(m.pcm ?? ''), 'base64'),
     lang: speechLangId(),
+    model: sttModelId(config.speechModel),
     log: scribeLog(m.take), // sizes and timings, never the key or what was said
   });
   send({ type: 'voice_text', take: m.take, ...(r.error ? { error: r.error, detail: r.detail } : { text: r.text }) });

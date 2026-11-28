@@ -34,10 +34,15 @@ export const sttLangId = (v) => (Object.hasOwn(STT_LANGS, v) ? v : 'auto');
 export const LOCAL_LANGS = ['bg', 'hr', 'cs', 'da', 'nl', 'en', 'et', 'fi', 'fr', 'de', 'el', 'hu', 'it', 'lv', 'lt', 'mt', 'pl', 'pt', 'ro', 'sk', 'sl', 'es', 'sv', 'ru', 'uk'];
 export const localCanRead = (lang) => sttLangId(lang) === 'auto' || LOCAL_LANGS.includes(sttLangId(lang).split('-')[0]);
 
-// The same model the app uses for quick Gemini jobs; it reads audio.
+// The model that reads takes. Measured on a real key (tools/check-gemini-stt.mjs): gemini-3.8-flash takes about 26 s
+// for 7 s of audio even with thinking off, so a faster one can be named in settings.json as "speechModel" until the
+// default is chosen from measurements.
 export const STT_MODEL = 'gemini-3.8-flash';
-// A take can be a minute; Gemini reads that in a few seconds.
+export const sttModelId = (v) => (typeof v === 'string' && /^gemini-[a-z0-9][a-z0-9.-]{1,60}$/.test(v) ? v : STT_MODEL);
+// How long one request may take, and how long the whole take may (key, request and a retry). A take of a minute can
+// need a while, so these are generous; the helper waits a little longer still (CLOUD_WAIT in voice-win).
 const TIMEOUT = 30_000;
+export const SCRIBE_DEADLINE = 35_000;
 
 /** 16-bit little-endian mono PCM (what the voice helper sends) in a WAV, the form Gemini takes inline. */
 export function wavFromPcm16(pcm, rate = 16000) {
@@ -60,9 +65,10 @@ export function wavFromSamples(samples, rate = 16000) {
 export const scribePrompt = (lang) => `Transcribe this audio word for word in ${STT_LANGS[sttLangId(lang)]}, written in that language's own script. `
   + 'Do not translate, summarise, answer or add anything. Reply with the transcript only; if nobody speaks, reply with nothing.';
 
-export const scribeRequest = (wav, lang) => ({
+export const scribeRequest = (wav, lang, { thinking = true } = {}) => ({
   contents: [{ parts: [{ text: scribePrompt(lang) }, { inline_data: { mime_type: 'audio/wav', data: Buffer.from(wav).toString('base64') } }] }],
-  generationConfig: { temperature: 0 },
+  // Thinking off: it only adds time to a job that is copying down what was said.
+  generationConfig: { temperature: 0, ...(thinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}) },
 });
 
 const waited = (ms) => (ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`);
@@ -76,22 +82,32 @@ export const scrub = (v) => String(v ?? '').replace(/AIza[0-9A-Za-z_-]{16,}/g, '
  */
 export async function geminiTranscribe({ key, wav, lang = 'auto', model = STT_MODEL, fetchImpl = fetch, timeout = TIMEOUT, signal } = {}) {
   if (!key) throw fail('key', 'No Gemini key');
-  let r;
-  try {
-    r = await fetchImpl(`${GEMINI_API}/models/${model}:generateContent`, {
-      method: 'POST',
-      headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
-      body: JSON.stringify(scribeRequest(wav, lang)),
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
-    });
-  } catch (e) {
-    if (signal?.aborted) throw fail('aborted', 'Stopped');
-    // Waiting too long and not getting through are different problems: the first says Google was slow to answer.
-    if (e?.name === 'TimeoutError') throw fail('timeout', `No answer in ${waited(timeout)}`, undefined, `no answer in ${waited(timeout)}`);
-    throw fail('network', 'Could not reach Gemini', undefined, scrub(e?.cause?.code ?? e?.cause?.message ?? e?.message));
+  // One clock for the whole call, a retry included.
+  const clock = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout);
+  const post = async (thinking) => {
+    try {
+      return await fetchImpl(`${GEMINI_API}/models/${model}:generateContent`, {
+        method: 'POST',
+        headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
+        body: JSON.stringify(scribeRequest(wav, lang, { thinking })),
+        signal: clock,
+      });
+    } catch (e) {
+      if (signal?.aborted) throw fail('aborted', 'Stopped');
+      // Waiting too long and not getting through are different problems: the first says Google was slow to answer.
+      if (e?.name === 'TimeoutError') throw fail('timeout', `No answer in ${waited(timeout)}`, undefined, `no answer in ${waited(timeout)}`);
+      throw fail('network', 'Could not reach Gemini', undefined, scrub(e?.cause?.code ?? e?.cause?.message ?? e?.message));
+    }
+  };
+  let r = await post(true);
+  let said = null;
+  if (!r.ok) said = await r.json().then((j) => j?.error?.message).catch(() => null);
+  // A model that doesn't take the thinking setting says so with a 400: ask again without it.
+  if (!r.ok && r.status === 400 && /thinking/i.test(said ?? '')) {
+    r = await post(false);
+    said = r.ok ? null : await r.json().then((j) => j?.error?.message).catch(() => null);
   }
   if (!r.ok) {
-    const said = await r.json().then((j) => j?.error?.message).catch(() => null);
     // A bad key is a 400 ("API_KEY_INVALID") as well as a 401 or 403.
     const detail = scrub(`HTTP ${r.status}${said ? `: ${said}` : ''}`);
     if (r.status === 401 || r.status === 403 || (r.status === 400 && /api key/i.test(said ?? ''))) throw fail('key', 'Gemini refused the key', r.status, detail);
@@ -111,7 +127,7 @@ const coded = (code, message) => Object.assign(new Error(message), { code });
  * so the helper is never left waiting and can read the take on this computer instead.
  * log(data) gets one small object per step (never the key or the words), to find where a take stopped.
  */
-export async function readTake({ getKey, pcm, lang = 'auto', log = () => {}, transcribe = geminiTranscribe, deadline = 15_000, requestTimeout = 12_000, now = Date.now } = {}) {
+export async function readTake({ getKey, pcm, lang = 'auto', log = () => {}, transcribe = geminiTranscribe, model = STT_MODEL, deadline = SCRIBE_DEADLINE, requestTimeout = TIMEOUT, now = Date.now } = {}) {
   const t0 = now();
   const ms = () => now() - t0;
   const ac = new AbortController();
@@ -124,8 +140,8 @@ export async function readTake({ getKey, pcm, lang = 'auto', log = () => {}, tra
     log({ phase: 'key', found: !!key, ms: ms() });
     if (!key) throw coded('key', 'No Gemini key');
     const wav = wavFromPcm16(pcm);
-    log({ phase: 'request', wavBytes: wav.length, ms: ms() });
-    const text = await transcribe({ key, wav, lang, timeout: requestTimeout, signal: ac.signal });
+    log({ phase: 'request', model, wavBytes: wav.length, ms: ms() });
+    const text = await transcribe({ key, wav, lang, model, timeout: requestTimeout, signal: ac.signal });
     log({ phase: 'response', chars: text.length, ms: ms(), ...(over ? { late: true } : {}) }); // late: nobody was waiting any more
     return { text };
   })();

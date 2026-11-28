@@ -1,13 +1,19 @@
-// Tries the Gemini speech request the way Roamies sends it, and a few variants, and prints how long each takes.
-// Usage (Git Bash, from the sidecar folder):  GEMINI_API_KEY=your-key node tools/check-gemini-stt.mjs [recording.wav|.mp3|.flac|.ogg|.aac]
-// Without a recording it uses 7 seconds of a quiet tone (the answer will be empty; the timing still counts).
+// Times the Gemini speech request for several models and says which is fastest and reads Farsi well.
+// Usage (Git Bash, from the sidecar folder):
+//   GEMINI_API_KEY=your-key EXPECT="سلام حال شما چطور است" node tools/check-gemini-stt.mjs my-recording.wav
+// - the recording: a .wav, .mp3, .flac, .ogg or .aac of you saying the EXPECT sentence (without one, 7 s of a tone is
+//   used: the timing still counts, the words don't)
+// - EXPECT: what you said; each model is scored on how many of its words it got
+// - MODELS: a comma list to try instead of the default ones
+// The key is only read from the environment: it isn't written anywhere.
 import fs from 'node:fs';
 const KEY = process.env.GEMINI_API_KEY;
-if (!KEY) { console.log('Set GEMINI_API_KEY first (see the usage line at the top).'); process.exit(1); }
+if (!KEY) { console.log('Set GEMINI_API_KEY first (see the usage at the top of this file).'); process.exit(1); }
 const API = 'https://generativelanguage.googleapis.com/v1beta';
-const MODEL = process.env.MODEL || 'gemini-3.8-flash';
+const CANDIDATES = (process.env.MODELS || 'gemini-3.8-flash-lite,gemini-3.5-flash-lite,gemini-2.5-flash-lite,gemini-2.5-flash,gemini-3.8-flash').split(',').map((s) => s.trim()).filter(Boolean);
+const EXPECT = process.env.EXPECT || '';
 const file = process.argv[2];
-const MIME = { wav: 'audio/wav', mp3: 'audio/mp3', flac: 'audio/flac', ogg: 'audio/ogg', aac: 'audio/aac', m4a: 'audio/aac' };
+const MIME = { wav: 'audio/wav', mp3: 'audio/mp3', flac: 'audio/flac', ogg: 'audio/ogg', aac: 'audio/aac', m4a: 'audio/mp4' };
 let bytes, mime = 'audio/wav';
 if (file) { bytes = fs.readFileSync(file); mime = MIME[file.split('.').pop().toLowerCase()] || 'audio/wav'; }
 else {
@@ -17,48 +23,50 @@ else {
   for (let i = 0; i < n; i++) buf.writeInt16LE(Math.round(Math.sin(i / 16000 * 2 * Math.PI * 220) * 2000), 44 + i * 2);
   bytes = buf;
 }
-console.log(`Audio: ${(bytes.length / 1024).toFixed(0)} KB (${mime}), model: ${MODEL}, node ${process.version}\n`);
+console.log(`Audio: ${(bytes.length / 1024).toFixed(0)} KB (${mime})${file ? '' : ' (a tone: only the timing means anything)'}, node ${process.version}\n`);
 const prompt = 'Transcribe this audio word for word, written in the language\'s own script. Do not translate, summarise, answer or add anything. Reply with the transcript only; if nobody speaks, reply with nothing.';
-const body = (extra = {}) => JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: bytes.toString('base64') } }] }], generationConfig: { temperature: 0, ...extra } });
+const body = (thinking) => JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: bytes.toString('base64') } }] }], generationConfig: { temperature: 0, ...(thinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } });
 const head = { 'x-goog-api-key': KEY, 'content-type': 'application/json' };
-const short = (s) => String(s ?? '').replace(/AIza[0-9A-Za-z_-]{16,}/g, '[key]').replace(/\s+/g, ' ').slice(0, 160);
+const short = (s, n = 160) => String(s ?? '').replace(/AIza[0-9A-Za-z_-]{16,}/g, '[key]').replace(/\s+/g, ' ').slice(0, n);
+const norm = (s) => s.normalize('NFKC').replace(/[\p{P}\p{S}]/gu, ' ').toLowerCase().split(/\s+/).filter(Boolean);
+const score = (said) => { const want = norm(EXPECT), got = new Set(norm(said)); return want.length ? Math.round(100 * want.filter((w) => got.has(w)).length / want.length) : null; };
 
-async function call(label, url, payload, stream = false) {
+async function once(model) {
   const t0 = Date.now();
   try {
-    const r = await fetch(url, { method: 'POST', headers: head, body: payload, signal: AbortSignal.timeout(45000) });
-    const first = Date.now() - t0;
-    const text = await r.text();
-    const total = Date.now() - t0;
-    let said = '', used = '';
-    try {
-      const parts = stream ? text.split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5))) : [JSON.parse(text)];
-      said = parts.map((p) => p.candidates?.[0]?.content?.parts?.map((x) => x.text ?? '').join('') ?? '').join('');
-      const u = parts.at(-1)?.usageMetadata;
-      if (u) used = ` thinking tokens: ${u.thoughtsTokenCount ?? 0}, output tokens: ${u.candidatesTokenCount ?? '?'}`;
-      if (!r.ok) said = `ERROR ${short(parts[0]?.error?.message ?? text)}`;
-    } catch { said = short(text); }
-    console.log(`${label}\n   HTTP ${r.status}, first byte ${first} ms, done ${total} ms,${used}\n   says: ${short(said) || '(nothing)'}\n`);
-  } catch (e) {
-    console.log(`${label}\n   FAILED after ${Date.now() - t0} ms: ${e.name} ${e.cause?.code ?? ''} ${short(e.cause?.message ?? e.message)}\n`);
-  }
+    let thinking = true;
+    let r = await fetch(`${API}/models/${model}:generateContent`, { method: 'POST', headers: head, body: body(thinking), signal: AbortSignal.timeout(60000) });
+    let j = await r.json().catch(() => null);
+    if (r.status === 400 && /thinking/i.test(j?.error?.message ?? '')) { thinking = false; r = await fetch(`${API}/models/${model}:generateContent`, { method: 'POST', headers: head, body: body(false), signal: AbortSignal.timeout(60000) }); j = await r.json().catch(() => null); }
+    const ms = Date.now() - t0;
+    if (!r.ok) return { ms, error: `HTTP ${r.status}: ${short(j?.error?.message)}` };
+    const said = (j?.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? '').join('').trim();
+    return { ms, said, thinking: j?.usageMetadata?.thoughtsTokenCount ?? 0, thinkingOff: thinking };
+  } catch (e) { return { ms: Date.now() - t0, error: `${e.name} ${e.cause?.code ?? ''} ${short(e.cause?.message ?? e.message)}` }; }
 }
 
-// 1. Is this model on the list for this key, and does it do generateContent?
+let listed = null;
 try {
-  const t0 = Date.now();
   const r = await fetch(`${API}/models?pageSize=200`, { headers: { 'x-goog-api-key': KEY }, signal: AbortSignal.timeout(20000) });
   const j = await r.json();
-  const all = j.models ?? [];
-  const mine = all.find((m) => m.name === `models/${MODEL}`);
-  if (!r.ok) console.log(`Model list: HTTP ${r.status}: ${short(j.error?.message)}`);
-  else console.log(`Model list: HTTP ${r.status} in ${Date.now() - t0} ms, ${all.length} models. ${MODEL}: ${mine ? `found (${(mine.supportedGenerationMethods || []).join(', ')})` : 'NOT in this key\'s list'}`);
-  console.log('Flash models that do generateContent:', all.filter((m) => /flash/.test(m.name) && (m.supportedGenerationMethods || []).includes('generateContent')).map((m) => m.name.replace('models/', '')).join(', ') || '(none)', '\n');
+  if (!r.ok) console.log(`Model list: HTTP ${r.status}: ${short(j.error?.message)}\n`);
+  else listed = new Set((j.models ?? []).filter((m) => (m.supportedGenerationMethods || []).includes('generateContent')).map((m) => m.name.replace('models/', '')));
 } catch (e) { console.log(`Model list FAILED: ${e.name} ${e.cause?.code ?? ''} ${short(e.message)}\n`); }
 
-// 2. The request as Roamies sends it, then variants.
-await call('A. As Roamies sends it', `${API}/models/${MODEL}:generateContent`, body());
-await call('B. With thinking turned down (thinkingLevel minimal)', `${API}/models/${MODEL}:generateContent`, body({ thinkingConfig: { thinkingLevel: 'minimal' } }));
-await call('C. With thinking off (thinkingBudget 0)', `${API}/models/${MODEL}:generateContent`, body({ thinkingConfig: { thinkingBudget: 0 } }));
-await call('D. Streamed (streamGenerateContent)', `${API}/models/${MODEL}:streamGenerateContent?alt=sse`, body(), true);
-console.log('Done. Send me this whole output.');
+const results = [];
+for (const model of CANDIDATES) {
+  if (listed && !listed.has(model)) { console.log(`${model}: not on this key's list, skipped`); continue; }
+  const runs = [await once(model)];
+  if (!runs[0].error && runs[0].ms < 20000) runs.push(await once(model));
+  for (const [i, r] of runs.entries()) {
+    console.log(`${model} run ${i + 1}: ${r.error ? `FAILED after ${r.ms} ms, ${r.error}` : `${(r.ms / 1000).toFixed(1)} s, thinking tokens ${r.thinking}${r.thinkingOff ? '' : ' (this model refused the thinking setting)'}${EXPECT ? `, ${score(r.said)}% of the words right` : ''}\n   says: ${short(r.said) || '(nothing)'}`}`);
+  }
+  const good = runs.filter((r) => !r.error);
+  if (good.length) results.push({ model, secs: Math.min(...good.map((r) => r.ms)) / 1000, score: EXPECT ? Math.max(...good.map((r) => score(r.said))) : null, said: good[0].said });
+  console.log('');
+}
+console.log('Summary (fastest first):');
+for (const r of results.sort((a, b) => a.secs - b.secs)) console.log(`  ${r.model.padEnd(26)} ${r.secs.toFixed(1)} s${r.score == null ? '' : `   ${r.score}% of words right`}`);
+const best = results.find((r) => r.score == null ? file : r.score >= 80);
+console.log(best ? `\nFastest that did well: ${best.model}. To use it, put "speechModel": "${best.model}" in settings.json (see the message I sent), or tell me.` : '\nNone did well enough to recommend (or no recording/EXPECT was given).');
+console.log('\nSend me this whole output.');
