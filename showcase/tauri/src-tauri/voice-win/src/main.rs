@@ -158,8 +158,9 @@ const MAX_SESSION: f64 = 60.0;
 // Keep the mic open a moment after release so a word said while letting go isn't clipped.
 const TAIL: f64 = 0.3;
 const FINAL_TIMEOUT: f64 = 30.0;
-// The app gives Gemini 30 s, then says so and the take is read here: wait longer than that for the answer.
-const CLOUD_WAIT: f64 = 45.0;
+// The app answers within 15 s, with words or an error. If nothing comes in this long (the message got lost, the app is
+// stuck), the take is read here instead, so a take can never hang on Gemini.
+const CLOUD_WAIT: f64 = 20.0;
 const READ_EVERY: f64 = 0.8;
 // Parakeet makes up words ("Thank you.") from silence, so a take is only read once the mic heard a voice:
 // about -49 dBFS, above room noise and below quiet speech.
@@ -266,6 +267,8 @@ struct Voice {
     cloud: bool,
     /// The take waiting for the app's answer, kept so it can be read here if Gemini can't.
     pending: Option<(u64, Vec<f32>)>,
+    /// When the pending take went to the app, for the log.
+    sent_at: f64,
     reading: bool,
     read_at: f64,
     read_len: usize,
@@ -323,6 +326,7 @@ impl Voice {
             engine_error: None,
             cloud: false,
             pending: None,
+            sent_at: 0.0,
             reading: false,
             read_at: 0.0,
             read_len: 0,
@@ -378,8 +382,14 @@ impl Voice {
                     self.tail_until = None;
                     self.close_take(now);
                 } else if self.final_until.is_some_and(|t| now >= t) {
-                    log("final read timed out");
-                    self.finalize();
+                    if let Some((take, audio)) = self.pending.take() {
+                        // The app never answered for a Gemini take: read it here.
+                        log(&format!("take {take}: no answer from the app after {:.1}s", now - self.sent_at));
+                        self.read_here(take, audio, now);
+                    } else {
+                        log("final read timed out");
+                        self.finalize();
+                    }
                 }
             }
             _ => {}
@@ -588,8 +598,11 @@ impl Voice {
         match &self.engine {
             // The app reads this take (Gemini): the audio goes out as text, and a copy stays for a failure.
             Some(_) if self.spoke && self.cloud => {
-                emit(json!({ "type": "transcribe", "take": self.take, "pcm": base64(&pcm16(&audio)) }));
+                let pcm = pcm16(&audio);
+                log(&format!("take {}: sent {:.1}s of audio ({} KB) to the app for Gemini", self.take, audio.len() as f64 / RATE as f64, pcm.len() / 1024));
+                emit(json!({ "type": "transcribe", "take": self.take, "pcm": base64(&pcm) }));
                 self.pending = Some((self.take, audio));
+                self.sent_at = now;
                 self.final_until = Some(now + CLOUD_WAIT);
             }
             Some(engine) if self.spoke && engine.send(Job { take: self.take, audio, last: true, wake: false }).is_ok() => self.final_until = Some(now + FINAL_TIMEOUT),
@@ -599,27 +612,37 @@ impl Voice {
 
     /// The app's answer for a cloud take: its words, or an error, and then the take is read here instead.
     fn on_cloud_text(&mut self, take: u64, text: Option<String>, error: Option<String>) {
+        let now = self.now();
         if take != self.take || self.phase != Phase::Finishing {
+            log(&format!("answer for take {take} ignored (this is take {}, {:?})", self.take, self.phase));
             return;
         }
-        let Some((pending_take, audio)) = self.pending.take().filter(|(t, _)| *t == take) else { return };
+        let Some((pending_take, audio)) = self.pending.take().filter(|(t, _)| *t == take) else {
+            log(&format!("answer for take {take} ignored (nothing was waiting for it)"));
+            return;
+        };
         match (text, error) {
             (Some(text), None) => {
                 // Said by a wake phrase: the phrase stays in; the AI knows "Hey Roamies" at the start is only waking it.
                 let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                log(&format!("take {take}: Gemini answered in {:.1}s ({} characters)", now - self.sent_at, text.chars().count()));
                 if !text.is_empty() {
                     self.best = text;
                 }
                 self.finalize();
             }
             (_, error) => {
-                log(&format!("cloud read failed ({}): reading it here", error.as_deref().unwrap_or("no answer")));
-                let now = self.now();
-                match &self.engine {
-                    Some(engine) if engine.send(Job { take: pending_take, audio, last: true, wake: false }).is_ok() => self.final_until = Some(now + FINAL_TIMEOUT),
-                    _ => self.finalize(),
-                }
+                log(&format!("take {take}: Gemini failed after {:.1}s ({}), reading it here", now - self.sent_at, error.as_deref().unwrap_or("no answer")));
+                self.read_here(pending_take, audio, now);
             }
+        }
+    }
+
+    /// Read a cloud take with the model on this PC; its result ends the take, as for any take.
+    fn read_here(&mut self, take: u64, audio: Vec<f32>, now: f64) {
+        match &self.engine {
+            Some(engine) if engine.send(Job { take, audio, last: true, wake: false }).is_ok() => self.final_until = Some(now + FINAL_TIMEOUT),
+            _ => self.finalize(),
         }
     }
 
@@ -1254,6 +1277,41 @@ mod tests {
             assert_eq!(v.best, "hello there");
             let _ = std::fs::remove_file(wav);
         }
+    }
+
+    #[test]
+    fn a_cloud_take_nobody_answers_is_read_here_and_never_hangs() {
+        let (mut v, jobs, wav) = cloud_take_ended();
+        let take = v.take;
+        assert_eq!(v.phase, Phase::Finishing);
+        let waits = v.final_until.expect("it doesn't wait for ever") - v.sent_at;
+        assert!(waits <= 20.0 + 0.001, "waits at most {waits} s");
+        v.tick();
+        assert!(jobs.try_recv().is_err(), "still waiting before the time is up");
+        assert_eq!(v.phase, Phase::Finishing);
+        // The time is up: the same audio is read here.
+        v.final_until = Some(0.0);
+        v.tick();
+        let job = jobs.try_recv().expect("read here after the wait");
+        assert!(job.last && job.take == take && !job.audio.is_empty());
+        assert!(v.pending.is_none());
+        // A late answer from the app for that take changes nothing; the local read ends it.
+        v.handle(Ev::Cmd(json!({ "cmd": "text", "take": take, "text": "too late" })));
+        assert_eq!(v.phase, Phase::Finishing);
+        assert_eq!(v.best, "");
+        v.on_text(job.take, "hello there".into(), true);
+        assert_eq!(v.phase, Phase::Idle);
+        assert_eq!(v.best, "hello there");
+        // And with no local model either, the take still ends instead of hanging.
+        let (tx, _events) = mpsc::channel();
+        let mut w = Voice::new(None, None, tx);
+        w.cloud = true;
+        w.phase = Phase::Finishing;
+        w.pending = Some((w.take, vec![0.1; 100]));
+        w.final_until = Some(0.0);
+        w.tick();
+        assert_eq!(w.phase, Phase::Idle, "no engine to fall back on: it ends, as an empty take");
+        let _ = std::fs::remove_file(wav);
     }
 
     #[test]

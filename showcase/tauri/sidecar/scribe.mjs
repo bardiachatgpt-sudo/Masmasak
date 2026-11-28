@@ -96,3 +96,43 @@ export async function geminiTranscribe({ key, wav, lang = 'auto', model = STT_MO
   const parts = body?.candidates?.[0]?.content?.parts ?? [];
   return parts.map((p) => (typeof p.text === 'string' ? p.text : '')).join('').split(/\s+/).filter(Boolean).join(' ');
 }
+
+const coded = (code, message) => Object.assign(new Error(message), { code });
+
+/**
+ * One take from the voice helper, start to finish: the key, the request, the answer. Always resolves, in at most
+ * `deadline` ms, with { text, ms } or { error, ms } (the error is a code: key, store, limit, network, timeout, service),
+ * so the helper is never left waiting and can read the take on this computer instead.
+ * log(data) gets one small object per step (never the key or the words), to find where a take stopped.
+ */
+export async function readTake({ getKey, pcm, lang = 'auto', log = () => {}, transcribe = geminiTranscribe, deadline = 15_000, requestTimeout = 12_000, now = Date.now } = {}) {
+  const t0 = now();
+  const ms = () => now() - t0;
+  const ac = new AbortController();
+  let timer, over = false;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(coded('timeout', 'Gemini took too long')), deadline); });
+  const work = (async () => {
+    log({ phase: 'received', pcmBytes: pcm.length, lang: sttLangId(lang) });
+    let key;
+    try { key = await getKey(); } catch { throw coded('store', 'The key could not be read'); }
+    log({ phase: 'key', found: !!key, ms: ms() });
+    if (!key) throw coded('key', 'No Gemini key');
+    const wav = wavFromPcm16(pcm);
+    log({ phase: 'request', wavBytes: wav.length, ms: ms() });
+    const text = await transcribe({ key, wav, lang, timeout: requestTimeout, signal: ac.signal });
+    log({ phase: 'response', chars: text.length, ms: ms(), ...(over ? { late: true } : {}) }); // late: nobody was waiting any more
+    return { text };
+  })();
+  work.catch(() => {}); // a failure after the deadline has been answered already
+  try {
+    return { ...(await Promise.race([work, late])), ms: ms() };
+  } catch (e) {
+    over = true;
+    ac.abort();
+    const code = e?.code && e.code !== 'aborted' ? e.code : 'service';
+    log({ phase: 'failed', code, status: e?.status ?? null, ms: ms() });
+    return { error: code, ms: ms() };
+  } finally {
+    clearTimeout(timer);
+  }
+}

@@ -1,7 +1,7 @@
 // Speech to text through Gemini, and the language and engine picks on Windows and Linux. Run: npm test
 import assert from 'node:assert/strict';
 import { GEMINI_API } from '../gemini.mjs';
-import { LOCAL_LANGS, STT_DEFAULT_ENGINE, STT_ENGINES, STT_LANGS, STT_MODEL, geminiTranscribe, localCanRead, scribePrompt, scribeRequest, sttEngineId, sttLangId, wavFromPcm16, wavFromSamples } from '../scribe.mjs';
+import { LOCAL_LANGS, STT_DEFAULT_ENGINE, STT_ENGINES, STT_LANGS, STT_MODEL, geminiTranscribe, localCanRead, readTake, scribePrompt, scribeRequest, sttEngineId, sttLangId, wavFromPcm16, wavFromSamples } from '../scribe.mjs';
 
 // The local engine is the default, and anything unknown falls back to it.
 assert.equal(STT_DEFAULT_ENGINE, 'local');
@@ -115,6 +115,70 @@ const codeOf = async (opts) => geminiTranscribe({ key: 'AIza-secret', wav, ...op
   // (AbortSignal.timeout doesn't keep Node alive by itself, so the test does.)
   const alive = setInterval(() => {}, 1000);
   assert.equal((await codeOf({ fetchImpl: hang, timeout: 20 })).code, 'network');
+  clearInterval(alive);
+}
+
+// readTake: a take from the voice helper, start to finish. It always answers, in time, and logs where it got to.
+{
+  const alive = setInterval(() => {}, 1000); // (timers that run out are what's tested: keep Node alive for them)
+  const pcm = Buffer.alloc(3200);
+  const never = () => new Promise(() => {});
+  const run = async (opts) => {
+    const logs = [];
+    const r = await readTake({ pcm, lang: 'fa-IR', log: (d) => logs.push(d), deadline: 60, requestTimeout: 40, ...opts });
+    return { r, logs, phases: logs.map((l) => l.phase) };
+  };
+
+  let seen;
+  const ok = await run({ getKey: async () => 'AIza-secret', transcribe: async (o) => { seen = o; return 'سلام دنیا'; } });
+  assert.equal(ok.r.text, 'سلام دنیا');
+  assert.equal(ok.r.error, undefined);
+  assert.deepEqual(ok.phases, ['received', 'key', 'request', 'response']);
+  assert.equal(seen.key, 'AIza-secret');
+  assert.equal(seen.lang, 'fa-IR');
+  assert.equal(seen.wav.toString('ascii', 0, 4), 'RIFF', 'the PCM went out as a WAV');
+  assert.equal(seen.wav.length, 44 + pcm.length);
+  assert.equal(seen.timeout, 40, 'the request has its own, shorter timeout');
+  assert.equal(ok.logs[0].pcmBytes, 3200);
+  assert.equal(ok.logs[1].found, true);
+
+  // No key, or a store that can't be read: an answer at once, so the take is read on this PC.
+  const nokey = await run({ getKey: async () => null, transcribe: never });
+  assert.equal(nokey.r.error, 'key');
+  assert.deepEqual(nokey.phases, ['received', 'key', 'failed']);
+  assert.equal((await run({ getKey: async () => { throw new Error('keychain locked'); }, transcribe: never })).r.error, 'store');
+
+  // Errors from Gemini keep their code and status.
+  const limited = await run({ getKey: async () => 'k', transcribe: async () => { throw Object.assign(new Error('x'), { code: 'limit', status: 429 }); } });
+  assert.equal(limited.r.error, 'limit');
+  assert.equal(limited.logs.at(-1).status, 429);
+  assert.equal((await run({ getKey: async () => 'k', transcribe: async () => { throw new Error('boom'); } })).r.error, 'service');
+
+  // Nothing hangs the helper: a key that never comes, or a request that never answers, ends at the deadline.
+  const t = Date.now();
+  const stuckKey = await run({ getKey: never, transcribe: never });
+  assert.equal(stuckKey.r.error, 'timeout');
+  assert.ok(Date.now() - t < 1000, 'answered at the deadline, not later');
+  assert.deepEqual(stuckKey.phases, ['received', 'failed']);
+  let aborted = false;
+  const stuckRequest = await run({ getKey: async () => 'k', transcribe: ({ signal }) => new Promise(() => signal.addEventListener('abort', () => { aborted = true; })) });
+  assert.equal(stuckRequest.r.error, 'timeout');
+  assert.ok(aborted, 'the request is cancelled when it is given up on');
+  assert.ok(stuckRequest.r.ms >= 50);
+
+  // An answer that comes after the deadline changes nothing; the log notes it as late.
+  let release;
+  const slow = await run({ getKey: async () => 'k', transcribe: () => new Promise((res) => { release = () => res('too late'); }) });
+  assert.equal(slow.r.error, 'timeout');
+  const n = slow.logs.length;
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(slow.r.error, 'timeout', 'the answer already given stands');
+  assert.deepEqual(slow.logs.slice(n).map((l) => [l.phase, l.late]), [['response', true]], 'it is only noted in the log, as late');
+
+  // The log has sizes and timings only: never the key or the words.
+  const text = JSON.stringify([...ok.logs, ...limited.logs, ...stuckRequest.logs]);
+  assert.ok(!text.includes('AIza-secret') && !text.includes('سلام'));
   clearInterval(alive);
 }
 

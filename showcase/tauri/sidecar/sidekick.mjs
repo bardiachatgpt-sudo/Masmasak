@@ -36,7 +36,7 @@ import { cleanWakeName, wakeName } from './wakename.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
-import { STT_LANGS, geminiTranscribe, localCanRead, sttEngineId, sttLangId, wavFromPcm16 } from './scribe.mjs';
+import { STT_LANGS, localCanRead, readTake, sttEngineId, sttLangId } from './scribe.mjs';
 import { copyText, createTools, expand, fitImage, formatWindows, imageBlock, oneYesNoAtATime, winOpen } from './tools.mjs';
 import { describeMarks } from './marks.mjs';
 import { faviconFor } from './draw.mjs';
@@ -2420,24 +2420,19 @@ let langInfo = null; // what the voice helper settled on for it: { id, engine, o
 // with the key saved for it (the secret store; the same one that speaks), and the words go back. Any failure is answered
 // with an error and the helper reads the take on this computer instead, so talking never just stops working.
 let scribeSaidAt = 0;
-const SCRIBE_WHY = { key: 'I need a working Google AI Studio key to listen with Gemini', limit: 'Gemini is rate limiting right now (the free allowance may be used up)', network: "I couldn't reach Gemini" };
+const SCRIBE_WHY = { key: 'I need a working Google AI Studio key to listen with Gemini', store: "I couldn't read your Gemini key", limit: 'Gemini is rate limiting right now (the free allowance may be used up)', network: "I couldn't reach Gemini", timeout: 'Gemini took too long' };
 async function scribeTake(m) {
-  const reply = (r) => send({ type: 'voice_text', take: m.take, ...r });
-  try {
-    const [key] = await voiceKey('gemini');
-    if (!key) throw Object.assign(new Error('no key'), { code: 'key' });
-    const text = await geminiTranscribe({ key, wav: wavFromPcm16(Buffer.from(String(m.pcm ?? ''), 'base64')), lang: speechLangId() });
-    logLine('scribe', { ok: true, chars: text.length }); // how long, never what was said
-    reply({ text });
-  } catch (e) {
-    const code = e?.code ?? 'service';
-    logLine('scribe', { ok: false, code });
-    reply({ error: code });
-    // Said once in a while, not every take.
-    if (Date.now() - scribeSaidAt > 10 * 60_000) {
-      scribeSaidAt = Date.now();
-      say(`${SCRIBE_WHY[code] ?? 'Gemini could not read that'}, so I read it on this computer instead.`, 'concerned');
-    }
+  const r = await readTake({
+    getKey: async () => (await voiceKey('gemini'))[0],
+    pcm: Buffer.from(String(m.pcm ?? ''), 'base64'),
+    lang: speechLangId(),
+    log: (d) => logLine('scribe', { take: m.take, ...d }), // sizes and timings, never the key or what was said
+  });
+  send({ type: 'voice_text', take: m.take, ...(r.error ? { error: r.error } : { text: r.text }) });
+  // Said once in a while, not every take.
+  if (r.error && Date.now() - scribeSaidAt > 10 * 60_000) {
+    scribeSaidAt = Date.now();
+    say(`${SCRIBE_WHY[r.error] ?? 'Gemini could not read that'}, so I read it on this computer instead.`, 'concerned');
   }
 }
 const voiceConfig = () => {
