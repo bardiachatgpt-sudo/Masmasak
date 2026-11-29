@@ -1,0 +1,152 @@
+# Jason: once a day, merges Ken Kai's Roamies (KenKaiii/Roamies, main) into this repository's main, keeping every change
+# of ours. If it merges cleanly and all the checks pass, it raises Jason's version and releases it, so the Update button
+# offers it. If the merge conflicts or a check fails, it opens a pull request and does NOT release.
+#
+# Needs JASON.md steps 1 to 4. The Jason branding is not part of the merge: the code keeps Ken's names, and
+# `node jason/brand.mjs` puts "Jason" on the texts people read each time the app is built, so a merge can't undo it
+# (and the check below fails if Ken changes something the branding rules depend on).
+name: Jason sync with Roamies
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: jason-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/KenKaiii/Roamies.git
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # persist-credentials off: the token is given only to the steps that push, never to the ones that run Ken's tests.
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Is Jason set up for releasing?
+        id: setup
+        env:
+          PUBKEY: ${{ vars.JASON_UPDATER_PUBKEY }}
+          PRIVATE: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -n "$PUBKEY" ] && [ -n "$PRIVATE" ]; then echo "ready=true" >> "$GITHUB_OUTPUT"
+          else echo "ready=false" >> "$GITHUB_OUTPUT"; echo "::notice::Jason's updater key isn't set up yet (JASON.md, steps 1 and 2), so nothing was merged."; fi
+
+      - name: Merge Roamies into a new branch
+        id: merge
+        if: steps.setup.outputs.ready == 'true'
+        run: |
+          git config user.name "jason-sync[bot]"
+          git config user.email "jason-sync@users.noreply.github.com"
+          jason/sync-merge.sh "$UPSTREAM"
+
+      # A conflict: put Ken's newest code on a branch and open a pull request, where GitHub shows the conflicts to fix.
+      - name: Open a pull request for the conflict
+        if: steps.merge.outputs.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          BRANCH: ${{ steps.merge.outputs.branch }}
+        run: |
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/remotes/upstream/main:refs/heads/$BRANCH"
+          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" = 0 ]; then
+            gh pr create --base main --head "$BRANCH" --title "Roamies has changes that conflict with Jason ($BRANCH)" \
+              --body "The daily merge of Ken Kai's Roamies could not be done by itself: some of its changes touch the same lines as yours. Nothing was changed on main and nothing was released. Open this pull request, press 'Resolve conflicts', keep your changes where they matter, and merge it. Then run the 'Jason: release my changes' workflow."
+          fi
+
+      - uses: actions/setup-node@v7
+        if: steps.merge.outputs.status == 'merged'
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: showcase/tauri/sidecar/package-lock.json
+
+      - name: Install sidecar dependencies
+        if: steps.merge.outputs.status == 'merged'
+        working-directory: showcase/tauri/sidecar
+        run: npm ci
+
+      - name: Test sidecar
+        id: sidecar
+        if: steps.merge.outputs.status == 'merged'
+        continue-on-error: true
+        working-directory: showcase/tauri/sidecar
+        run: npm test
+
+      - name: Check the Jason branding still fits
+        id: brand
+        if: steps.merge.outputs.status == 'merged'
+        continue-on-error: true
+        run: node jason/brand.mjs check
+
+      - name: Test the voice helper
+        id: voice
+        if: steps.merge.outputs.status == 'merged'
+        continue-on-error: true
+        working-directory: showcase/tauri/src-tauri/voice-win
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+          cargo test
+
+      - name: Decide
+        id: decide
+        if: steps.merge.outputs.status == 'merged'
+        env:
+          SIDECAR: ${{ steps.sidecar.outcome }}
+          BRAND: ${{ steps.brand.outcome }}
+          VOICE: ${{ steps.voice.outcome }}
+        run: |
+          failed=""
+          [ "$SIDECAR" = success ] || failed="$failed the app's tests,"
+          [ "$BRAND" = success ] || failed="$failed the Jason branding check,"
+          [ "$VOICE" = success ] || failed="$failed the voice helper's tests,"
+          if [ -z "$failed" ]; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "ok=false" >> "$GITHUB_OUTPUT"; echo "failed=${failed%,}" >> "$GITHUB_OUTPUT"; fi
+
+      # Something failed: the merge result goes on a branch with a pull request that says what, and nothing is released.
+      - name: Open a pull request for the failed checks
+        if: steps.decide.outputs.ok == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          BRANCH: ${{ steps.merge.outputs.branch }}
+          FAILED: ${{ steps.decide.outputs.failed }}
+        run: |
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BRANCH"
+          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" = 0 ]; then
+            gh pr create --base main --head "$BRANCH" --title "Roamies merge needs a look: these failed:$FAILED" \
+              --body "Ken Kai's Roamies merged without conflicts, but these checks failed:$FAILED. Nothing was changed on main and nothing was released. Open the failed run in the Actions tab to see why; fix it on this branch (or ask Claude to), then merge and run the 'Jason: release my changes' workflow."
+          fi
+
+      # All good: main moves forward to the merge, the version goes up, and a release starts.
+      - name: Update main, raise the version and release
+        if: steps.decide.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          BRANCH: ${{ steps.merge.outputs.branch }}
+        run: |
+          git checkout -q main
+          git merge --ff-only "$BRANCH"
+          VER=$(node jason/release-tools.mjs bump patch)
+          git add showcase/tauri/src-tauri/tauri.jason.conf.json
+          git commit -qm "Jason $VER: merged Roamies upstream"
+          if git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main; then
+            gh workflow run jason-release.yml --ref main
+            echo "Merged and released Jason $VER"
+          else
+            # main is protected or the push was refused: put it on a branch for a pull request instead, and don't release.
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BRANCH"
+            gh pr create --base main --head "$BRANCH" --title "Roamies merged cleanly (Jason $VER): please merge" \
+              --body "The checks passed, but main could not be updated directly. Merge this pull request, then run the 'Jason: release my changes' workflow with 'none'."
+          fi

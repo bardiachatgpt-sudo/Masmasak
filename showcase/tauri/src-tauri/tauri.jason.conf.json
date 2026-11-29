@@ -1,0 +1,18 @@
+{
+  "productName": "Jason",
+  "version": "1.0.0",
+  "identifier": "io.github.bardiachatgpt-sudo.jason",
+  "bundle": {
+    "publisher": "Jason",
+    "shortDescription": "Jason: your AI desktop companion",
+    "longDescription": "Jason is an AI companion that lives on your desktop. It is built on Roamies by Ken Kai (AGPL-3.0)."
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/bardiachatgpt-sudo/Masmasak/releases/latest/download/latest.json",
+        "https://raw.githubusercontent.com/bardiachatgpt-sudo/Masmasak/updates/latest.json"
+      ]
+    }
+  }
+}
