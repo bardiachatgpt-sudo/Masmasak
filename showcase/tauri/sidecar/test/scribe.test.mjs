@@ -54,6 +54,16 @@ assert.match(scribePrompt('fa-IR'), /Persian \(Farsi\)/);
 assert.match(scribePrompt('fa-IR'), /own script/);
 assert.match(scribePrompt('nonsense'), /whatever language is spoken/);
 assert.match(scribePrompt('fa-IR'), /Do not translate/);
+// Mixed speech: mostly the chosen language, some English; each word in the script of the language it was said in.
+assert.match(scribePrompt('fa-IR'), /mostly speaks Persian \(Farsi\), but may also speak English, or a mix of the two/);
+assert.match(scribePrompt('fa-IR'), /English words stay in Latin letters and are never spelled phonetically/);
+assert.match(scribePrompt('fa-IR'), /script of the language it was actually spoken in/);
+assert.match(scribePrompt('fa-IR'), /Persian \(Farsi\) words are written in their own script/);
+assert.match(scribePrompt('ja-JP'), /mostly speaks Japanese, but may also speak English/);
+assert.match(scribePrompt('auto'), /any language, or a mix of languages/);
+assert.ok(!/mostly speaks/.test(scribePrompt('auto')) && !/mostly speaks/.test(scribePrompt('en-US')), 'no "mostly X, also English" for auto or English');
+assert.match(scribePrompt('en-US'), /speaks English\./);
+assert.match(scribePrompt('nonsense'), /any language, or a mix/);
 const req = scribeRequest(wav, 'fa-IR');
 assert.equal(req.contents[0].parts[1].inline_data.mime_type, 'audio/wav');
 assert.equal(Buffer.from(req.contents[0].parts[1].inline_data.data, 'base64').equals(wav), true);

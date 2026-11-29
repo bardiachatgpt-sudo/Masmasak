@@ -73,8 +73,21 @@ export function wavFromSamples(samples, rate = 16000) {
   return wavFromPcm16(pcm, rate);
 }
 
-export const scribePrompt = (lang) => `Transcribe this audio word for word in ${STT_LANGS[sttLangId(lang)]}, written in that language's own script. `
-  + 'Do not translate, summarise, answer or add anything. Reply with the transcript only; if nobody speaks, reply with nothing.';
+// People who speak Persian (or Arabic, Hindi...) often drop English words into a sentence, or switch for whole ones. The model
+// is told to expect that and to write each word in the script of the language it was said in, so "meeting" stays in Latin
+// letters instead of being spelled out in Persian script.
+export const scribePrompt = (lang) => {
+  const id = sttLangId(lang), name = STT_LANGS[id];
+  const mixed = id === 'auto'
+    ? 'The speaker may use any language, or a mix of languages: write down whatever language is spoken. '
+    : id === 'en-US'
+      ? 'The speaker speaks English. '
+      : `The speaker mostly speaks ${name}, but may also speak English, or a mix of the two. `;
+  const script = id === 'auto' || id === 'en-US' ? '' : `${name} words are written in their own script. `;
+  return `${mixed}Transcribe this audio word for word. Write each word in the script of the language it was actually spoken in: `
+    + `English words stay in Latin letters and are never spelled phonetically in another script. ${script}`
+    + 'Do not translate, summarise, answer or add anything. Reply with the transcript only; if nobody speaks, reply with nothing.';
+};
 
 // Thinking only adds time to a job that is copying down what was said. Models differ in how it is turned down: most take
 // a budget of 0, some take no setting at all, and some only a level.
