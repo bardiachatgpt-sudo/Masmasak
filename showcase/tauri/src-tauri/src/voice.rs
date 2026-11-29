@@ -267,6 +267,13 @@ fn handle_voice(app: &AppHandle, msg: Value) {
         }
         return;
     }
+    // Windows and Linux, Gemini engine: a finished take goes to the app to be read (the key stays there). It must get
+    // through even during setup; the answer comes back as voice_text. Never to the pages, it's the whole recording.
+    if msg.get("type").and_then(Value::as_str) == Some("transcribe") {
+        eprintln!("voice: take {} ({} KB) forwarded to the sidecar for Gemini", msg.get("take").and_then(Value::as_u64).unwrap_or(0), msg.get("pcm").and_then(Value::as_str).map_or(0, str::len) / 1024);
+        to_sidecar(app, &json!({ "type": "voice_transcribe", "take": msg.get("take"), "pcm": msg.get("pcm") }));
+        return;
+    }
     if msg.get("type").and_then(Value::as_str) == Some("ready") {
         app.state::<Voice>().1.store(0, Ordering::Relaxed);
         // A started (or restarted) helper doesn't know the picked mic yet: the sidecar sends it again.

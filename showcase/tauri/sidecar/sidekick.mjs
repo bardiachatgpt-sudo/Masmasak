@@ -36,6 +36,7 @@ import { cleanWakeName, wakeName } from './wakename.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
+import { STT_LANGS, localCanRead, readTake, sttEngineId, sttLangId, sttModelId } from './scribe.mjs';
 import { copyText, createTools, expand, fitImage, formatWindows, imageBlock, oneYesNoAtATime, winOpen } from './tools.mjs';
 import { describeMarks } from './marks.mjs';
 import { faviconFor } from './draw.mjs';
@@ -137,7 +138,9 @@ const DEFAULTS = {
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
   onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, volume: 100, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, setupVersion: 0, size: 'default', look: 'classic', introDone: false,
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
-  speechLang: 'auto', // the language talking is recognised in (macOS): 'auto' follows the Mac's language list, or a locale like 'ar-SA'
+  speechLang: 'auto', // the language talking is recognised in: 'auto' (macOS: follows the Mac's language list), or a locale like 'ar-SA' or 'fa-IR'
+  speechModel: '', // the Gemini model that tries a take first (Windows and Linux): '' is the app's pick (gemini-3.5-flash-lite); gemini-3.8-flash is the backup
+  speechEngine: 'local', // what reads talking on Windows and Linux: 'local' (Parakeet on this computer) or 'gemini' (the recording goes to Google; scribe.mjs)
   tts: 'fish', // which one speaks: 'fish' (Fish Audio), 'gemini' or 'voicestudio' (the VoiceStudio app on this computer)
   studioSpeak: 'short', // how much VoiceStudio says out loud: 'short', 'medium' or 'full' (it renders slower than real time)
   studioVoices: {}, // look → its VoiceStudio voice (a saved profile id; none: the selected engine's default voice)
@@ -2393,7 +2396,7 @@ function panelState() {
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
     studio: tts().local ? studioState() : null,
     voice: VOICE_OK ? {
-      on: !!config.voice, lang: speechLangId(), langOnline: langInfo && langInfo.id === speechLangId() ? langInfo.online : null, studioSpeak: config.studioSpeak === 'full' || config.studioSpeak === 'medium' ? config.studioSpeak : 'short', keys: HOTKEYS_OK ? talkSymbols() : null, ready: voiceReady(), mac: MAC, mute: config.muteWhileTalking !== false, autoListen: !!config.autoListen, liveVoice: !!config.liveVoice, listenEvery: !!config.listenEvery, listenSecs: listenSecs(), listenChoices: LISTEN_SECS, snoozeListen: !!config.snoozeListen, wake: WAKE_OK, wakeWord: !!config.wakeWord, wakeName: wakeName(config),
+      on: !!config.voice, lang: speechLangId(), engine: speechEngineId(), canEngine: NEEDS_MODEL, geminiKey: !!ttsKeys.gemini, localReads: localCanRead(speechLangId()), langOnline: langInfo && langInfo.id === speechLangId() ? langInfo.online : null, studioSpeak: config.studioSpeak === 'full' || config.studioSpeak === 'medium' ? config.studioSpeak : 'short', keys: HOTKEYS_OK ? talkSymbols() : null, ready: voiceReady(), mac: MAC, mute: config.muteWhileTalking !== false, autoListen: !!config.autoListen, liveVoice: !!config.liveVoice, listenEvery: !!config.listenEvery, listenSecs: listenSecs(), listenChoices: LISTEN_SECS, snoozeListen: !!config.snoozeListen, wake: WAKE_OK, wakeWord: !!config.wakeWord, wakeName: wakeName(config),
       // The mic picker: what the voice helper lists, the pick ('' is automatic) and the mic automatic uses now.
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
@@ -2410,10 +2413,40 @@ function panelState() {
 
 // The languages talking can be recognised in (macOS). 'auto' follows the Mac's own language list.
 const SPEECH_LANGS = ['auto', 'en-US', 'ar-SA', 'he-IL', 'es-ES', 'fr-FR', 'de-DE', 'it-IT', 'pt-BR', 'ja-JP', 'ko-KR', 'zh-CN', 'hi-IN'];
-const speechLangId = () => (SPEECH_LANGS.includes(config.speechLang) ? config.speechLang : 'auto');
+// Windows and Linux have their own list (scribe.mjs), which has Persian.
+const speechLangId = () => (MAC ? (SPEECH_LANGS.includes(config.speechLang) ? config.speechLang : 'auto') : sttLangId(config.speechLang));
+const speechEngineId = () => (NEEDS_MODEL ? sttEngineId(config.speechEngine) : 'local');
 let langInfo = null; // what the voice helper settled on for it: { id, engine, online }
+// Windows and Linux with the Gemini engine: a finished take comes from the voice helper as 16-bit PCM and goes to Gemini
+// with the key saved for it (the secret store; the same one that speaks), and the words go back. Any failure is answered
+// with an error and the helper reads the take on this computer instead, so talking never just stops working.
+let scribeSaidAt = 0;
+// Each step goes to the activity log (<Data>/logs/<date>.log) and to stderr, which the app keeps in sidekick.log beside
+// sidekick-voice.log: one of them is always where you are already looking.
+let scribeLogged = false;
+const scribeLog = (take) => (d) => {
+  if (!scribeLogged) { scribeLogged = true; console.error(`[scribe] activity log: ${LOG_DIR}`); }
+  logLine('scribe', { take, ...d });
+  console.error(`[scribe] ${JSON.stringify({ take, ...d })}`);
+};
+const SCRIBE_WHY = { key: 'I need a working Google AI Studio key to listen with Gemini', store: "I couldn't read your Gemini key", limit: 'Gemini is rate limiting right now (the free allowance may be used up)', network: "I couldn't reach Gemini", timeout: 'Gemini took too long' };
+async function scribeTake(m) {
+  const r = await readTake({
+    getKey: async () => (await voiceKey('gemini'))[0],
+    pcm: Buffer.from(String(m.pcm ?? ''), 'base64'),
+    lang: speechLangId(),
+    model: sttModelId(config.speechModel),
+    log: scribeLog(m.take), // sizes and timings, never the key or what was said
+  });
+  send({ type: 'voice_text', take: m.take, ...(r.error ? { error: r.error, detail: r.detail } : { text: r.text }) });
+  // Said once in a while, not every take.
+  if (r.error && Date.now() - scribeSaidAt > 10 * 60_000) {
+    scribeSaidAt = Date.now();
+    say(`${SCRIBE_WHY[r.error] ?? 'Gemini could not read that'}, so I read it on this computer instead.`, 'concerned');
+  }
+}
 const voiceConfig = () => {
-  send({ type: 'voice_config', enabled: VOICE_OK && config.voice && voiceReady(), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
+  send({ type: 'voice_config', enabled: VOICE_OK && config.voice && voiceReady(), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', ...(NEEDS_MODEL ? { model: MODEL_DIR, cloud: speechEngineId() === 'gemini' } : {}) });
   // The native listening pill beside the cursor stays hidden while the notch capsule is where I appear.
   send({ type: 'pill', on: notchMode() === 'off' });
 };
@@ -2475,6 +2508,7 @@ function onVoice(m) {
   }
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
   else if (m.type === 'voice_ready') micPick();
+  else if (m.type === 'voice_transcribe' && NEEDS_MODEL) scribeTake(m);
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
   else if (m.type === 'voice_lang') { langInfo = { id: String(m.id ?? ''), engine: String(m.engine ?? ''), online: !!m.online }; logLine('speech_lang', langInfo); panel(); }
   else if (m.type === 'voice_error') {
@@ -2580,6 +2614,17 @@ async function onMenu(id, via) {
     const lang = id.slice(11);
     if (!SPEECH_LANGS.includes(lang)) return;
     config.speechLang = lang; langInfo = null; saveConfig(); voiceConfig(); menu();
+  }
+  // Windows and Linux: the language, and which engine reads it. Only the pick is kept here; the key stays in the secret store.
+  else if (id.startsWith('speechlang:') && NEEDS_MODEL) {
+    const lang = id.slice(11);
+    if (!Object.hasOwn(STT_LANGS, lang)) return;
+    config.speechLang = lang; saveConfig(); voiceConfig(); menu();
+  }
+  else if (id.startsWith('speechengine:') && NEEDS_MODEL) {
+    const engine = id.slice(13);
+    if (engine !== sttEngineId(engine)) return;
+    config.speechEngine = engine; saveConfig(); voiceConfig(); menu();
   }
   else if (/^studiospeak_(short|medium|full)$/.test(id)) { config.studioSpeak = id.slice(12); speech.setStudioSpeak?.(config.studioSpeak); saveConfig(); menu(); }
   // The two master switches.

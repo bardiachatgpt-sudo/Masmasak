@@ -2053,6 +2053,11 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         // The panel's mic picker: ask for the list, and pass on the pick (an id from it, or "" for automatic).
         Some("voice_mics") => to_voice(app, &json!({ "cmd": "mics" })),
         Some("voice_mic") => to_voice(app, &json!({ "cmd": "mic", "id": msg.get("id").and_then(Value::as_str).unwrap_or("") })),
+        // The app's answer for a take it read for the voice helper (Gemini): {"take":n,"text":"…"} or {"take":n,"error":"…"}.
+        Some("voice_text") => {
+            eprintln!("voice: the sidecar answered take {} ({}{})", msg.get("take").and_then(Value::as_u64).unwrap_or(0), msg.get("error").and_then(Value::as_str).unwrap_or("with text"), msg.get("detail").and_then(Value::as_str).map(|d| format!(": {d}")).unwrap_or_default());
+            to_voice(app, &json!({ "cmd": "text", "take": msg.get("take"), "text": msg.get("text"), "error": msg.get("error"), "detail": msg.get("detail") }));
+        }
         Some("voice_config") => {
             if let Some(dir) = msg.get("model").and_then(Value::as_str) {
                 *app.state::<VoiceModel>().0.lock().unwrap() = Some(dir.to_owned());
@@ -2071,6 +2076,12 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 // The language takes are recognised in ("auto": the Mac's own language list). macOS helper only.
                 let lang = msg.get("lang").and_then(Value::as_str).unwrap_or("auto");
                 to_voice(app, &json!({ "cmd": "lang", "id": lang }));
+                // Windows and Linux: the Gemini engine is on, so the app reads takes (off: the helper does, as before).
+                #[cfg(any(windows, target_os = "linux"))]
+                {
+                    let cloud = msg.get("cloud").and_then(Value::as_bool).unwrap_or(false);
+                    to_voice(app, &json!({ "cmd": "cloud", "on": cloud }));
+                }
             } else {
                 stop_voice(app);
             }

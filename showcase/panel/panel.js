@@ -901,18 +901,30 @@
   const SPEAK_LANGS = [['auto', 'Automatic (my Mac\'s languages)'], ['en-US', 'English'], ['ar-SA', 'العربية · Arabic'], ['he-IL', 'עברית · Hebrew'],
     ['es-ES', 'Español · Spanish'], ['fr-FR', 'Français · French'], ['de-DE', 'Deutsch · German'], ['it-IT', 'Italiano · Italian'],
     ['pt-BR', 'Português · Portuguese'], ['ja-JP', '日本語 · Japanese'], ['ko-KR', '한국어 · Korean'], ['zh-CN', '中文 · Chinese'], ['hi-IN', 'हिन्दी · Hindi']];
+  // Windows and Linux add Persian (Apple's recogniser isn't asked for it) and pick who reads the words.
+  const PERSIAN = ['fa-IR', 'فارسی · Persian'];
+  const SPEAK_ENGINES = [['local', 'On this computer'], ['gemini', 'Gemini']];
   const SPEAK_ONLINE = 'This language goes to Apple\'s servers. Add it under Dictation in System Settings to keep it on this Mac.';
   // The Speak in select, shown on a Mac while voice control is on, with the online hint under it when it applies.
   function speakPicker(v) {
     const lang = v.lang ?? 'auto';
-    const online = v.langOnline === true || (['ar-SA', 'he-IL'].includes(lang) && v.langOnline == null);
+    const online = v.mac && (v.langOnline === true || (['ar-SA', 'he-IL'].includes(lang) && v.langOnline == null));
+    const langs = v.mac ? SPEAK_LANGS : [...SPEAK_LANGS.slice(0, 2), PERSIAN, ...SPEAK_LANGS.slice(2)];
+    const gemini = v.engine === 'gemini';
     return el('div', { className: 'reveal', 'data-anim': 'speakin' },
       el('p', { className: 'sub', textContent: 'Speak in' }),
       el('p', { className: 'why wrap', textContent: 'The language you talk to me in.' }),
       el('span', { className: 'px field select' },
         el('select', { 'aria-label': 'Language I speak', 'data-k': 'speechlang', on: { change: (e) => act(`speechlang:${e.target.value}`) } },
-          SPEAK_LANGS.map(([code, label]) => el('option', { value: code, textContent: label, dir: 'auto', selected: code === lang })))),
-      online ? el('p', { className: 'why wrap', role: 'status', textContent: SPEAK_ONLINE }) : null);
+          langs.map(([code, label]) => el('option', { value: code, textContent: label, dir: 'auto', selected: code === lang })))),
+      online ? el('p', { className: 'why wrap', role: 'status', textContent: SPEAK_ONLINE }) : null,
+      // Windows and Linux: who reads what you say. Gemini sends the recording to Google with your own AI Studio key.
+      v.canEngine ? el('div', { className: 'reveal', 'data-anim': 'speakengine' },
+        el('p', { className: 'sub', textContent: 'Recognise speech with' }),
+        picks('Recognise speech with', SPEAK_ENGINES, v.engine ?? 'local', (x) => act(`speechengine:${x}`), 'speechengine'),
+        el('p', { className: 'why wrap', role: 'status', textContent: !gemini
+          ? (v.localReads === false ? 'This language isn’t one the on-computer model reads. Pick Gemini for it.' : 'Stays on this computer. Reads English and many European languages.')
+          : (v.geminiKey ? 'Each take is sent to Google to be read, with your own Google AI Studio key.' : 'Needs a Google AI Studio key: add it on the Model page or under Voice. Until then I listen on this computer.') })) : null);
   }
   // Wayland: the commands to bind to keys in the desktop's settings (no app may hold its own shortcuts there).
   // A command shows only after copying it failed, so it can be copied by hand.
@@ -932,7 +944,7 @@
         v.download && v.download.status !== 'downloading' ? el('div', { className: 'links' }, link(v.download.status === 'error' ? 'Retry the download' : `Download (${v.download.size})`, () => act('voicedl'), { k: 'voicedl' })) : null,
         micPicker(v),
         v.mac ? toggle('Mute Mac while talking', 'Other sounds go quiet while you talk', v.mute, () => act('mutetalk'), 'mutetalk') : null,
-        v.mac && v.on ? speakPicker(v) : null)
+        v.on && (v.mac || v.canEngine) ? speakPicker(v) : null)
       : group(null, 'When the mic opens without a key.', null,
         toggle('Auto-listen', needs(v.listenEvery ? 'Mic opens after every spoken reply.' : 'Mic opens when I ask you something.'), v.autoListen, () => act('autolisten'), 'autolisten'),
         toggle('Live conversation', needs(v.wake ? 'Say the wake word or “let’s talk”, then just keep talking. Bye, Esc or a pause ends it.' : 'Say “let’s talk”, then just keep talking. Bye, Esc or a pause ends it.'), v.liveVoice, () => act('livevoice'), 'livevoice'),
@@ -1431,6 +1443,7 @@
       if (id.startsWith('effort_')) { const at = id.indexOf(':'); s.efforts[id.slice(7, at)] = id.slice(at + 1); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (s.voice && ['autolisten', 'listenevery', 'livevoice'].includes(id)) { const k = id === 'autolisten' ? 'autoListen' : id === 'livevoice' ? 'liveVoice' : 'listenEvery'; s.voice[k] = !s.voice[k]; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (s.voice && id.startsWith('speechlang:')) { s.voice.lang = id.slice(11); s.voice.langOnline = ['ar-SA', 'he-IL'].includes(s.voice.lang) ? true : null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (s.voice && id.startsWith('speechengine:')) { s.voice.engine = id.slice(13); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (s.voice && id.startsWith('listensecs:')) { s.voice.listenSecs = Number(id.slice(11)); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       // Removing a row (a skill, connection, job, fact or commitment) comes back as new state, as from the sidecar.
       const gone = [[/^skill:forget:(.+)$/, 'skills', (x, v) => x.slug === v], [/^mcp:remove:(.+)$/, 'connections', (x, v) => x.name === v], [/^job:remove:(.+)$/, 'jobs', (x, v) => x.id === v],
