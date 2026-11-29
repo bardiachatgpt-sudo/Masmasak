@@ -1,0 +1,48 @@
+# Jason: "Release my changes". The button to press after your own changes are on main: it raises the version, commits it
+# and starts the release, so the Update button in the installed app offers it. (The daily merge of Roamies does the same by
+# itself.) Choose "none" the very first time, or to release the version as it is.
+name: "Jason: release my changes"
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: How much to raise the version
+        type: choice
+        options: [patch, minor, major, none]
+        default: patch
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: jason-release-now
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Raise the version, commit it and start the release
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          git config user.name "jason-release[bot]"
+          git config user.email "jason-release@users.noreply.github.com"
+          VER=$(node jason/release-tools.mjs bump "$BUMP")
+          if [ "$BUMP" != none ]; then
+            git add showcase/tauri/src-tauri/tauri.jason.conf.json
+            git commit -qm "Jason $VER"
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+          fi
+          gh workflow run jason-release.yml --ref main
+          echo "Releasing Jason $VER: watch the 'Jason release' workflow in the Actions tab."

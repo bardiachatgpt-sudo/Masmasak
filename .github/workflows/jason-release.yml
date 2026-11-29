@@ -1,0 +1,198 @@
+# Jason: builds the Windows installer, signs the update with Jason's own key and publishes a GitHub Release.
+# Runs when a version tag is pushed (v1.2.3), or from the other Jason workflows / the Actions tab ("Run workflow"), which
+# make the tag themselves. Ken's release.yml (macOS, Linux, his signing) is switched off in this fork; see JASON.md.
+#
+# Needs (JASON.md, steps 1 to 3): the secrets TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD and the
+# repository variable JASON_UPDATER_PUBKEY. The installer itself is not Authenticode-signed (that needs a paid certificate),
+# so Windows SmartScreen warns the first time; the in-app Update button checks the update's own signature instead.
+name: Jason release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jason-release
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+        working-directory: showcase/tauri
+    env:
+      GH_TOKEN: ${{ github.token }}
+      JASON_UPDATER_PUBKEY: ${{ vars.JASON_UPDATER_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: showcase/tauri/sidecar/package-lock.json
+
+      # Stops early, in plain words, when the updater key isn't in place: an update signed with another key can't be installed.
+      - name: Check Jason's updater key is set up
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$JASON_UPDATER_PUBKEY" ] || missing="$missing\n - the variable JASON_UPDATER_PUBKEY (the public key)"
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || missing="$missing\n - the secret TAURI_SIGNING_PRIVATE_KEY (the private key file's text)"
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ] || missing="$missing\n - the secret TAURI_SIGNING_PRIVATE_KEY_PASSWORD (the password you chose)"
+          if [ -n "$missing" ]; then printf "::error::Jason's updater key is not set up yet. Missing:$missing\nSee JASON.md, steps 1 and 2.\n"; exit 1; fi
+
+      - name: Work out the version
+        run: |
+          VER=$(node ../../jason/release-tools.mjs version)
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VER" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but Jason's version is $VER (tauri.jason.conf.json). Use the Jason: release my changes workflow, or tag v$VER."; exit 1
+          fi
+          DRAFT=$(gh release view "v$VER" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$DRAFT" = false ]; then echo "::error::Jason v$VER is already released. Raise the version first (the Jason: release my changes workflow does)."; exit 1; fi
+          echo "Building Jason $VER"
+
+      - name: Install sidecar dependencies
+        working-directory: showcase/tauri/sidecar
+        run: npm ci
+
+      # The tests run on the code as it is, before the branding below changes its texts.
+      - name: Test sidecar
+        working-directory: showcase/tauri/sidecar
+        run: npm test
+
+      - name: Check the branding rules still fit the code
+        working-directory: ${{ github.workspace }}
+        run: node jason/brand.mjs check
+
+      - name: Brand the app as Jason
+        working-directory: ${{ github.workspace }}
+        run: node jason/brand.mjs apply
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            showcase/tauri/src-tauri -> target
+            showcase/tauri/src-tauri/voice-win -> target
+            showcase/tauri/src-tauri/hands-win -> target
+          key: jason-x86_64-pc-windows-msvc
+
+      - name: Install the Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      # The installer builder needs NSIS, which it downloads from GitHub release links that can time out; fetch the same
+      # files through the API first (hash-checked). If this fails the builder still tries itself.
+      - name: Prefetch NSIS for the Windows installer
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'tauri'; $tmp = Join-Path $env:RUNNER_TEMP 'nsis'
+          New-Item -ItemType Directory -Force $dir, $tmp | Out-Null
+          try {
+            gh release download nsis-3.13 -R tauri-apps/binary-releases -p nsis-3.13.zip -D $tmp --clobber
+            if ($LASTEXITCODE) { throw 'NSIS download failed' }
+            gh release download nsis_tauri_utils-v0.5.3 -R tauri-apps/nsis-tauri-utils -p nsis_tauri_utils.dll -D $tmp --clobber
+            if ($LASTEXITCODE) { throw 'nsis_tauri_utils download failed' }
+            if ((Get-FileHash (Join-Path $tmp 'nsis-3.13.zip') -Algorithm SHA1).Hash -ne 'DB14F8AF2EA346B786C6AE19343F61AAF5E09B8E') { throw 'NSIS hash mismatch' }
+            if ((Get-FileHash (Join-Path $tmp 'nsis_tauri_utils.dll') -Algorithm SHA1).Hash -ne '75197FEE3C6A814FE035788D1C34EAD39349B860') { throw 'nsis_tauri_utils hash mismatch' }
+            Remove-Item -Recurse -Force (Join-Path $dir 'NSIS'), (Join-Path $dir 'nsis-3.13') -ErrorAction SilentlyContinue
+            Expand-Archive (Join-Path $tmp 'nsis-3.13.zip') -DestinationPath $dir
+            Rename-Item (Join-Path $dir 'nsis-3.13') 'NSIS'
+            $add = Join-Path $dir 'NSIS/Plugins/x86-unicode/additional'
+            New-Item -ItemType Directory -Force $add | Out-Null
+            Copy-Item (Join-Path $tmp 'nsis_tauri_utils.dll') $add
+            Write-Host "NSIS ready in $dir"
+          } catch { Write-Host "Couldn't prefetch NSIS ($_); the bundler will download it itself." }
+
+      # build.sh builds the voice helper (Rust, with ONNX Runtime beside it) and the hands helper, bundles the sidecar and
+      # runs `cargo tauri build`. The two --config files change the name, the identifier, the version, the update address and
+      # the update public key; Ken's tauri.conf.json is not touched.
+      - name: Build the installer and sign the update
+        env:
+          TAURI_BUNDLES: nsis
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: ./build.sh release --target x86_64-pc-windows-msvc --config tauri.jason.conf.json --config "$(node ../../jason/release-tools.mjs pubkey-config)"
+
+      # Installs the real installer the way you would (silently, for this user) and checks every part landed, the helpers
+      # start from where they were installed, and the app starts its sidecar.
+      - name: Smoke test the Windows installer
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw 'No installer was built' }
+          if ($setup.Name -ne "Jason_${env:VER}_x64-setup.exe") { throw "The installer is called $($setup.Name), not Jason_${env:VER}_x64-setup.exe" }
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode) { throw "The installer failed (exit code $($p.ExitCode))" }
+          $app = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Jason'), (Join-Path $env:ProgramFiles 'Jason') -Filter roamies.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $app) { throw 'The app is not where the installer puts it (a Jason folder)' }
+          $dir = $app.DirectoryName
+          "Installed in $dir"
+          $missing = @('roamies-node.exe', 'roamies-voice.exe', 'roamies-hands.exe', 'sidecar/sidekick.mjs', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'onnxruntime.dll') | Where-Object { -not (Test-Path (Join-Path $dir $_)) }
+          if ($missing) { throw "The installed app is missing: $($missing -join ', ')" }
+          & (Join-Path $dir 'roamies-hands.exe') --self-test
+          if ($LASTEXITCODE) { throw "The installed hands helper failed its self-test ($LASTEXITCODE)" }
+          $ort = & (Join-Path $dir 'roamies-voice.exe') --test-ort
+          if ($LASTEXITCODE) { throw "The installed voice helper couldn't run ONNX Runtime: $ort" }
+          $perms = & (Join-Path $dir 'roamies-voice.exe') --perms
+          if (-not ($perms -match '"type":"perms"')) { throw "The installed voice helper didn't start: $perms" }
+          # Voice off so the first run doesn't download the voice model.
+          $data = Join-Path $env:RUNNER_TEMP 'jason-installed'
+          New-Item -ItemType Directory -Force $data | Out-Null
+          Set-Content (Join-Path $data 'sidekick.json') '{"onboarded":true,"setupVersion":2,"voice":false}'
+          $env:ROAMIES_DATA_DIR = $data
+          $run = Start-Process -FilePath $app.FullName -PassThru
+          $logs = Join-Path $data 'Roamies/Data/logs'
+          $started = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 1
+            if ($run.HasExited) { break }
+            if (Get-ChildItem $logs -Filter *.log -ErrorAction SilentlyContinue | Select-String -Pattern ' start ' -Quiet) { $started = $true; break }
+          }
+          $alive = -not $run.HasExited
+          if ($alive) { taskkill /PID $run.Id /T /F | Out-Null }
+          if (-not ($started -and $alive)) {
+            Get-Content (Join-Path $env:USERPROFILE 'Roamies/Data/logs/sidekick.log') -ErrorAction SilentlyContinue | Select-Object -Last 40
+            throw "The installed Jason didn't start its sidecar (started: $started, still running: $alive)"
+          }
+          "The installed Jason started its sidecar (pid $($run.Id))"
+
+      # The installer and its signature go on the release, then the feed the Update button reads (latest.json), then the
+      # release is published. Only now, after everything above worked, does a release exist for the Update button to find.
+      - name: Publish the release
+        run: |
+          TAG="v$VER"
+          B=src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis
+          SETUP="$B/Jason_${VER}_x64-setup.exe"
+          [ -f "$SETUP" ] && [ -f "$SETUP.sig" ] || { echo "::error::The installer or its signature is missing"; exit 1; }
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Jason $VER" --generate-notes
+          gh release upload "$TAG" "$SETUP" "$SETUP.sig" --clobber
+          gh release view "$TAG" --json assets > assets.json
+          node ../../jason/release-tools.mjs latest-json "$VER" assets.json "$SETUP.sig" > latest.json
+          cat latest.json
+          gh release upload "$TAG" latest.json --clobber
+          gh release edit "$TAG" --draft=false --latest
+
+      # A second address for the Update button, for when GitHub's release links are slow: the newest latest.json on the
+      # `updates` branch (the same idea as Ken's update-feed.yml, which doesn't run for releases a workflow publishes).
+      - name: Put the feed on the updates branch
+        run: |
+          mkdir ../../feed && cp latest.json ../../feed/ && cd ../../feed
+          git init -q -b updates
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" add latest.json
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Update feed: v$VER"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:updates
+          echo "The Update button now sees Jason $VER"
